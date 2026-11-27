@@ -1,0 +1,534 @@
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { copyFile, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { promisify } from 'node:util';
+import { WebSocketServer } from 'ws';
+import { handleMessage, parseGroupId, QuestionReplies, queuePrompt, sendText, watch } from './bot.js';
+import { ForumBridge, controlRequest, topicLink, topicTitle } from './forum.js';
+
+const execAsync = promisify(execFile);
+
+test('only the owner in their private chat can submit a prompt', async () => {
+  const queued = [], replies = [];
+  const owner = 123;
+  const prompt = '--help; echo "$HOME"';
+  const message = { from: { id: owner }, chat: { type: 'private', id: owner }, text: prompt };
+  const handle = m => handleMessage(m, owner, 'thread', t => queued.push(t), t => replies.push(t), 'OurBot');
+  await handle({ ...message, from: { id: 999 } });
+  await handle({ ...message, chat: { type: 'group', id: owner } });
+  await handle({ ...message, chat: { type: 'private', id: 999 } });
+  assert.deepEqual(replies, []);
+  await handle({ ...message, chat: { type: 'supergroup', id: -100123, is_forum: true }, text: '/whereami', message_thread_id: 44 });
+  assert.equal(replies.pop(), 'TELEGRAM_GROUP_ID=-100123, topic 44');
+  await handle({ ...message, chat: { type: 'supergroup', id: -100123 }, text: '/whereami@OurBot' });
+  assert.equal(replies.pop(), 'TELEGRAM_GROUP_ID=-100123. Enable topics in the group.');
+  await handle({ ...message, chat: { type: 'supergroup', id: -100123 }, text: '/whereami@OtherBot' });
+  await handle({ ...message, chat: { type: 'supergroup', id: -100123 }, from: undefined, text: '/whereami@OurBot' });
+  await handle({ ...message, text: '/status@OtherBot' });
+  assert.deepEqual(replies, []);
+  await handle({ ...message, text: '/status@OurBot' });
+  assert.match(replies.pop(), /Connected to Codex session/);
+  await handle({ ...message, text: '/status' });
+  await handle(message);
+  assert.deepEqual(queued, [prompt]);
+  assert.equal(replies.length, 1);
+});
+
+test('subscription forwards commentary and final text of the selected thread', {timeout: 5000}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-codex-test-'));
+  const socket = join(dir, 'daemon.sock');
+  const server = createServer();
+  const wss = new WebSocketServer({server});
+  t.after(async () => {
+    for (const client of wss.clients) client.terminate();
+    wss.close();
+    server.close();
+    await rm(dir, {recursive: true, force: true});
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  const threadId = 'selected';
+  const requests = [];
+  wss.on('connection', ws => {
+    const send = msg => ws.send(JSON.stringify(msg));
+    ws.on('message', raw => {
+      const {method, id, params} = JSON.parse(raw);
+      requests.push(method);
+      if (method === 'initialize') send({id, result: {}});
+      if (method !== 'thread/resume') return;
+      send({id, result: {thread: {id: params.threadId}}});
+      for (const [thread, type, text, phase] of [
+        ['other', 'agentMessage', 'private'],
+        [threadId, 'commandExecution', 'shell output'],
+        [threadId, 'agentMessage', 'Checking', 'commentary'],
+        [threadId, 'agentMessage', 'Done', 'final_answer'],
+      ]) send({method: 'item/completed', params: {threadId: thread, item: {type, text, phase}}});
+      ws.close();
+    });
+  });
+  const received = [];
+  await assert.rejects(watch(socket, threadId, () => received.push('ready'), t => received.push(t)), /closed/);
+  assert.deepEqual(requests, ['initialize', 'initialized', 'thread/resume']);
+  assert.deepEqual(received, ['ready', 'Checking', 'Done']);
+});
+
+test('live async question replies steer the exact turn and item without entering the queue', {timeout: 5000}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-question-test-'));
+  const socket = join(dir, 'daemon.sock');
+  const server = createServer();
+  const wss = new WebSocketServer({server});
+  const abort = new AbortController();
+  t.after(async () => {
+    abort.abort();
+    for (const client of wss.clients) client.terminate();
+    wss.close(); server.close();
+    await rm(dir, {recursive: true, force: true});
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  const thread = '00000000-0000-4000-a000-000000000001';
+  const turn = 'turn-one';
+  const sent = [], steers = [], queued = [], replies = [], reactions = [];
+  const api = async (method, body) => {
+    if (method === 'setMessageReaction') {
+      reactions.push(body);
+      return true;
+    }
+    assert.equal(method, 'sendMessage');
+    const result = {message_id: 100 + sent.length};
+    sent.push({...body, ...result});
+    return result;
+  };
+  const questions = new QuestionReplies(api, join(dir, 'questions.json'), 'bot-1');
+  await questions.load();
+  let daemon;
+  wss.on('connection', ws => {
+    daemon = ws;
+    ws.on('message', raw => {
+      const {id, method, params} = JSON.parse(raw);
+      if (method === 'initialize') ws.send(JSON.stringify({id, result: {}}));
+      if (method === 'thread/resume') ws.send(JSON.stringify({id, result: {thread: {id: params.threadId}}}));
+      if (method === 'turn/steer') {
+        steers.push(params);
+        ws.send(JSON.stringify({id, result: {turnId: turn}}));
+      }
+    });
+  });
+  let steer;
+  const ready = new Promise(resolve => {
+    const session = watch(socket, thread, (_id, _metadata, submit) => { steer = submit; resolve(); },
+      () => {}, undefined, abort.signal, {
+        questions: (id, turnId, item) => questions.publish(id, turnId, item, 7, 22),
+        turnEnded: (id, turnId) => questions.endTurn(id, turnId),
+      });
+    session.catch(() => {});
+  });
+  await ready;
+  daemon.send(JSON.stringify({method: 'item/completed', params: {threadId: thread, turnId: turn,
+    item: {type: 'agentMessage', id: 'same-name', text: 'Choose', delivery: 'async',
+      questions: [{title: 'Same?', options: ['Yes', 'No']}, {title: 'Same?', options: ['A', 'B']}]}}}));
+  for (let n = 0; sent.length !== 2 && n < 100; n++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(sent.length, 2);
+  assert.match(sent[0].text, /1\. Yes/);
+  assert.match(sent[1].text, /2\. B/);
+  questions.items[1].createdAt = Date.now() - 31000;
+  await questions.save(); // An expanded desktop card may still be live after 30 seconds.
+  const base = {chat: {type: 'private', id: 7}, from: {id: 7}, message_thread_id: 22};
+  const handle = message => handleMessage(message, 7, thread, text => queued.push(text),
+    text => replies.push(text), 'OurBot', questions, steer);
+  const second = {...base, message_id: 501, text: 'B', reply_to_message: {message_id: 101}};
+  await handle({...second, from: {id: 8}});
+  await handle({...second, chat: {type: 'private', id: 8}});
+  await handle({...second, message_thread_id: 23});
+  assert.equal(steers.length, 0);
+  await handle(second);
+  assert.equal(steers.length, 1);
+  assert.deepEqual(reactions, [{chat_id: 7, message_id: 501, reaction: [{type: 'emoji', emoji: '✍'}]}]);
+  assert.deepEqual(replies, []);
+  assert.equal(steers[0].expectedTurnId, turn);
+  assert.equal(steers[0].threadId, thread);
+  assert.deepEqual(JSON.parse(steers[0].input[0].text.split('\n')[1]), [{
+    questionItemId: JSON.stringify(['request_user_input_async', 'same-name', 1]), question: 'Same?', answer: 'B',
+  }]);
+  assert.equal(queued.length, 1); // The wrong-topic message is an ordinary prompt.
+  assert.equal(queued[0], 'B');
+  await handle(second);
+  assert.match(replies.at(-1), /no longer active/);
+  assert.equal(steers.length, 1);
+  await handle({...base, message_id: 502, text: 'A', reply_to_message: {message_id: 100}});
+  assert.deepEqual(reactions.map(reaction => reaction.message_id), [501, 502]);
+  assert.deepEqual(JSON.parse(steers[1].input[0].text.split('\n')[1]), [{
+    questionItemId: JSON.stringify(['request_user_input_async', 'same-name', 0]), question: 'Same?', answer: 'A',
+  }]);
+  await handle({...base, text: 'regular text'});
+  assert.deepEqual(queued, ['B', 'regular text']);
+  daemon.send(JSON.stringify({method: 'turn/completed', params: {threadId: thread, turn: {id: turn, status: 'completed'}}}));
+  for (let n = 0; questions.items[0].state !== 'stale' && n < 100; n++) await new Promise(resolve => setTimeout(resolve, 5));
+  const restored = new QuestionReplies(api, join(dir, 'questions.json'), 'bot-1');
+  await restored.load();
+  assert.equal(restored.items.length, 2);
+  await restored.answer(second, thread, steer, text => replies.push(text));
+  assert.match(replies.at(-1), /no longer active/);
+  assert.equal(steers.length, 2);
+});
+
+test('forum question replies stay in their bound topic and survive a bot restart', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-question-forum-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const group = -1001234567890, owner = 7;
+  const sent = [], steers = [];
+  const reactions = [];
+  const api = async (method, body) => {
+    if (method === 'setMessageReaction') {
+      reactions.push(body);
+      return true;
+    }
+    const result = {message_id: 200 + sent.length};
+    sent.push({...body, ...result});
+    return result;
+  };
+  const options = {api, owner, group, tokenId: '99', socketPath: 'unused', dir, botUsername: 'OurBot'};
+  let bridge = new ForumBridge(options);
+  await bridge.questions.load();
+  const first = '00000000-0000-4000-a000-000000000001';
+  const second = '00000000-0000-4000-a000-000000000002';
+  bridge.entries = {[first]: {state: 'open', topicId: 101}, [second]: {state: 'open', topicId: 102}};
+  await bridge.questions.publish(first, 'turn-1', {id: 'item-1', questions: [{title: 'First?'}]}, group, 101);
+  await bridge.questions.publish(second, 'turn-2', {id: 'item-2', questions: [{title: 'Second?'}]}, group, 102);
+  assert.deepEqual(sent.map(m => m.message_thread_id), [101, 102]);
+  bridge = new ForumBridge(options);
+  await bridge.questions.load();
+  bridge.entries = {[first]: {state: 'open', topicId: 101}, [second]: {state: 'open', topicId: 102}};
+  bridge.watchers.set(first, {steer: async (...args) => { steers.push(args); return {turnId: args[1]}; }});
+  bridge.watchers.set(second, {steer: async (...args) => { steers.push(args); return {turnId: args[1]}; }});
+  const message = {chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: owner},
+    message_thread_id: 102, message_id: 503, text: 'Second answer', reply_to_message: {message_id: 201}};
+  await bridge.handle({...message, from: {id: 8}});
+  await bridge.handle({...message, chat: {id: group + 1, type: 'supergroup', is_forum: true}});
+  await bridge.handle({...message, message_thread_id: 999});
+  assert.equal(steers.length, 0);
+  await bridge.handle(message);
+  assert.equal(steers.length, 1);
+  assert.deepEqual(reactions, [{chat_id: group, message_id: 503, reaction: [{type: 'emoji', emoji: '✍'}]}]);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(steers[0].slice(0, 2), [second, 'turn-2']);
+  assert.deepEqual(JSON.parse(steers[0][2].split('\n')[1]), [{
+    questionItemId: JSON.stringify(['request_user_input_async', 'item-2', 0]),
+    question: 'Second?', answer: 'Second answer',
+  }]);
+  await bridge.handle(message);
+  assert.equal(steers.length, 1);
+  assert.match(sent.at(-1).text, /no longer active/);
+  await bridge.questions.endTurn(first, 'turn-1');
+  await bridge.handle({...message, message_thread_id: 101, reply_to_message: {message_id: 200}});
+  assert.equal(steers.length, 1);
+  assert.match(sent.at(-1).text, /no longer active/);
+});
+
+test('uncertain steer result never falls back to the ordinary queue', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-question-uncertain-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const questions = new QuestionReplies(async () => ({message_id: 501}), join(dir, 'questions.json'), 'bot');
+  await questions.publish('thread', 'turn', {id: 'item', questions: [{title: 'Continue?'}]}, 7);
+  const queued = [], replies = [];
+  const message = {chat: {id: 7, type: 'private'}, from: {id: 7}, text: 'Yes', reply_to_message: {message_id: 501}};
+  let rejectSteer, calls = 0;
+  const pending = new Promise((_, reject) => { rejectSteer = reject; });
+  const handle = () => handleMessage(message, 7, 'thread', text => queued.push(text),
+    text => replies.push(text), 'OurBot', questions, () => { calls++; return pending; });
+  const first = handle(), second = handle();
+  for (let n = 0; calls === 0 && n < 100; n++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(calls, 1);
+  rejectSteer(new Error('timeout'));
+  await Promise.all([first, second]);
+  await handle();
+  assert.deepEqual(queued, []);
+  assert.ok(replies.some(text => /did not confirm/.test(text)));
+  assert.equal(replies.filter(text => /no longer active/.test(text)).length, 2);
+});
+
+test('Telegram chunks preserve emoji at a message boundary', async () => {
+  const chunks = [];
+  const text = '\u0430'.repeat(3999) + '🙂\u0445';
+  await sendText((method, body) => chunks.push(body.text), 123, text);
+  assert.deepEqual(chunks.map(s => s.length), [3999, 3]);
+  assert.equal(chunks.join(''), text);
+});
+
+test('forum title does not use the first prompt preview', () => {
+  assert.equal(topicTitle({preview: 'private first message'}, '00000000-0000-4000-a000-000000000001'), 'Codex 00000000');
+});
+
+test('forum IDs use Telegram numeric conversion across supergroup range', () => {
+  for (const [group, linkId] of [
+    [-1000123456789, 123456789],
+    [-1001234567890, 1234567890],
+    [-1012345678901, 12345678901],
+    [-1997852516352, 997852516352],
+  ]) {
+    assert.equal(parseGroupId(String(group)), group);
+    assert.equal(topicLink(group, 42), `https://t.me/c/${linkId}/42`);
+  }
+  assert.equal(parseGroupId('-1000000000001'), -1000000000001);
+  assert.throws(() => parseGroupId('-1000000000000'), /TELEGRAM_GROUP_ID/);
+  assert.throws(() => parseGroupId('-1997852516353'), /TELEGRAM_GROUP_ID/);
+});
+
+test('installed codex queue submits literal Telegram text over the selected Unix socket', {timeout: 10000}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-queue-test-'));
+  const path = join(dir, 'daemon.sock');
+  const server = createServer();
+  const wss = new WebSocketServer({server});
+  t.after(async () => {
+    for (const ws of wss.clients) ws.terminate();
+    wss.close();
+    server.close();
+    await rm(dir, {recursive: true, force: true});
+  });
+  server.listen(path);
+  await once(server, 'listening');
+  const thread = '00000000-0000-4000-a000-000000000001';
+  const text = '--help; echo "$HOME"\ncheck';
+  const inputs = [];
+  wss.on('connection', ws => ws.on('message', raw => {
+    const {id, method, params} = JSON.parse(raw);
+    if (id === undefined) return;
+    let result;
+    if (method === 'initialize') result = {codexHome: dir, platformFamily: 'unix', platformOs: 'linux', userAgent: 'test'};
+    if (method === 'thread/read') result = {thread: {status: {type: 'idle'}}};
+    if (method === 'thread/queue/add') {
+      inputs.push([params.threadId, params.input[0].text]);
+      result = {queuedSubmission: {...params, id: 'test-submission'}};
+    }
+    ws.send(JSON.stringify(result ? {id, result} : {id, error: {code: -32601, message: method}}));
+  }));
+  const {stdout} = await queuePrompt(path, thread, text);
+  assert.match(stdout, /Queued message/);
+  assert.deepEqual(inputs, [[thread, text]]);
+});
+
+test('the WSL helper switches a live subscription and the old thread stops forwarding', {timeout: 6000}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-switch-'));
+  const socket = join(dir, 'app.sock');
+  const target = join(dir, '.bridge-thread');
+  const helper = join(dir, 'use-this-session');
+  await copyFile(new URL('./use-this-session', import.meta.url), helper);
+  const server = createServer();
+  const wss = new WebSocketServer({server});
+  t.after(async () => {
+    for (const ws of wss.clients) ws.terminate();
+    wss.close();
+    server.close();
+    await rm(dir, {recursive: true, force: true});
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  const first = '00000000-0000-4000-a000-000000000001';
+  const second = '00000000-0000-4000-a000-000000000002';
+  const released = [], received = [];
+  wss.on('connection', ws => ws.on('message', raw => {
+    const {method, id, params} = JSON.parse(raw);
+    const send = msg => ws.send(JSON.stringify(msg));
+    if (method === 'initialize') send({id, result: {}});
+    if (method === 'thread/resume') send({id, result: {thread: {id: params.threadId}}});
+    if (method === 'thread/unsubscribe') {
+      released.push(params.threadId);
+      send({id, result: {}});
+      for (const threadId of [first, second])
+        send({method: 'item/completed', params: {threadId, item: {type: 'agentMessage', text: threadId}}});
+      ws.close();
+    }
+  }));
+  const selected = [];
+  function ready(id) {
+    selected.push(id);
+    if (id === first) execFileSync(helper, {env: {...process.env, CODEX_THREAD_ID: second}});
+  }
+  assert.throws(() => execFileSync(helper, {env: {...process.env, CODEX_THREAD_ID: ''}, stdio: 'pipe'}));
+  await assert.rejects(watch(socket, first, ready, text => received.push(text), target), /closed/);
+  assert.deepEqual(selected, [first, second]);
+  assert.deepEqual(released, [first]);
+  assert.deepEqual(received, [second]);
+  assert.equal((await readFile(target, 'utf8')).trim(), second);
+});
+
+test('forum control keeps two sessions isolated through concurrent attach, restart and topic lifecycle', {timeout: 10000}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-forum-'));
+  const socket = join(dir, 'codex.sock');
+  const server = createServer();
+  const wss = new WebSocketServer({server});
+  const first = '00000000-0000-4000-a000-000000000001';
+  const second = '00000000-0000-4000-a000-000000000002';
+  const group = -1001234567890;
+  const requests = [], sent = [], calls = [];
+  let bridge, failResume = false, failTopic101 = false;
+  t.after(async () => {
+    await bridge?.close();
+    for (const ws of wss.clients) ws.terminate();
+    wss.close();
+    server.close();
+    await rm(dir, {recursive: true, force: true});
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  wss.on('connection', ws => ws.on('message', raw => {
+    const {id, method, params} = JSON.parse(raw);
+    if (method === 'initialized') return;
+    let result;
+    if (method === 'initialize') result = {codexHome: dir, platformFamily: 'unix', platformOs: 'linux', userAgent: 'test'};
+    if (method === 'thread/resume') {
+      if (failResume && params.threadId === first) {
+        ws.send(JSON.stringify({id, error: {message: 'session unavailable'}}));
+        return;
+      }
+      result = {thread: {id: params.threadId, name: `Session ${params.threadId.slice(-1)}`}};
+    }
+    if (method === 'thread/read') result = {thread: {status: {type: 'idle'}}};
+    if (method === 'thread/queue/add') {
+      requests.push([params.threadId, params.input[0].text]);
+      result = {queuedSubmission: {...params, id: 'queued'}};
+    }
+    ws.send(JSON.stringify(result ? {id, result} : {id, error: {message: method}}));
+  }));
+  const reactions = [];
+  const api = async (method, body) => {
+    calls.push(method);
+    if (method === 'setMessageReaction') {
+      reactions.push(body);
+      if (body.message_id === 502) throw new Error('reaction unavailable');
+    }
+    if (method === 'createForumTopic') {
+      await new Promise(resolve => setTimeout(resolve, 30));
+      return {message_thread_id: body.name === 'Session 1' ? 101 : 102};
+    }
+    if (method === 'sendMessage' && failTopic101 && body.message_thread_id === 101) throw new Error('topic missing');
+    if (method === 'sendMessage') sent.push(body);
+    return true;
+  };
+  const options = {api, owner: 7, group, tokenId: '99', socketPath: socket, dir, botUsername: 'OurBot'};
+  bridge = new ForumBridge(options);
+  await bridge.start();
+  const [a, b, again] = await Promise.all([
+    controlRequest('attach', first, undefined, false, bridge.controlPath),
+    controlRequest('attach', second, undefined, false, bridge.controlPath),
+    controlRequest('attach', first, undefined, false, bridge.controlPath),
+  ]);
+  assert.match(a, /t\.me\/c\/1234567890\/101/);
+  assert.match(b, /t\.me\/c\/1234567890\/102/);
+  assert.equal(a, again);
+  assert.equal(calls.filter(x => x === 'createForumTopic').length, 2);
+  assert.equal(bridge.entries[first].title, 'Session 1');
+  for (const name of ['use-this-session', 'bot.js', 'forum.js', 'package.json'])
+    await copyFile(new URL(`./${name}`, import.meta.url), join(dir, name));
+  await symlink(new URL('./node_modules', import.meta.url).pathname, join(dir, 'node_modules'), 'dir');
+  const helperEnv = {...process.env, TELEGRAM_GROUP_ID: String(group), CODEX_THREAD_ID: first};
+  const helper = await execAsync(join(dir, 'use-this-session'), [], {env: helperEnv});
+  assert.match(helper.stdout, /t\.me\/c\/1234567890\/101/);
+  await bridge.handle({chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: 7}, message_thread_id: 101, message_id: 501, text: 'first'});
+  await bridge.handle({chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: 7}, message_thread_id: 102, message_id: 502, text: 'second'});
+  await bridge.handle({chat: {id: group + 1, type: 'supergroup', is_forum: true}, from: {id: 7}, message_thread_id: 101, text: 'other group'});
+  await bridge.handle({chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: 8}, message_thread_id: 101, text: 'other sender'});
+  await bridge.handle({chat: {id: 7, type: 'private'}, from: {id: 7}, text: 'private route'});
+  await bridge.handle({chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: 7}, message_thread_id: 999, text: 'other topic'});
+  assert.deepEqual(requests, [[first, 'first'], [second, 'second']]);
+  assert.deepEqual(reactions, [501, 502].map(message_id => ({
+    chat_id: group, message_id, reaction: [{ type: 'emoji', emoji: '✍' }],
+  })));
+  assert.deepEqual(sent, []);
+  await bridge.handle({chat: {id: group, type: 'supergroup'}, from: {id: 7}, text: '/whereami@OurBot'});
+  assert.equal(sent.pop().text, `TELEGRAM_GROUP_ID=${group}. Enable topics in the group.`);
+  await bridge.handle({chat: {id: group, type: 'supergroup'}, from: {id: 7}, text: '/whereami@OtherBot'});
+  assert.equal(sent.length, 0);
+  await bridge.close();
+  failResume = true;
+  bridge = new ForumBridge(options);
+  await bridge.start();
+  assert.match(bridge.description(first), /offline/);
+  assert.match(bridge.description(second), /open/);
+  failResume = false;
+  assert.equal(await controlRequest('attach', first, undefined, false, bridge.controlPath), a);
+  assert.equal(calls.filter(x => x === 'createForumTopic').length, 2);
+  failTopic101 = true;
+  for (const ws of wss.clients) for (const threadId of [first, second])
+    ws.send(JSON.stringify({method: 'item/completed', params: {threadId, item: {type: 'agentMessage', text: `new ${threadId}`}}}));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.match(bridge.description(first), /offline/);
+  assert.ok(sent.some(x => x.text === `new ${second}` && x.message_thread_id === 102));
+  failTopic101 = false;
+  assert.match(await bridge.action('status', first), /open/);
+  const localClose = await execAsync(join(dir, 'use-this-session'), ['close'], {env: helperEnv});
+  assert.match(localClose.stdout, /closed/);
+  assert.match(await bridge.attach(first), /closed/);
+  assert.equal(calls.filter(x => x === 'createForumTopic').length, 2);
+  const before = sent.length;
+  for (const ws of wss.clients) for (const threadId of [first, second])
+    ws.send(JSON.stringify({method: 'item/completed', params: {threadId, item: {type: 'agentMessage', text: threadId}}}));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(sent.filter(x => x.text === first).length, 0);
+  assert.ok(sent.slice(before).some(x => x.text === second && x.message_thread_id === 102));
+  assert.match(await bridge.action('reopen', first), /open/);
+  const serviceMessage = {chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: 7}, message_thread_id: 101};
+  await bridge.handle({...serviceMessage, forum_topic_closed: {}});
+  assert.match(bridge.description(first), /closed/);
+  await bridge.handle({...serviceMessage, forum_topic_reopened: {}});
+  assert.match(bridge.description(first), /open/);
+  const messagesBeforeClose = sent.length;
+  await bridge.handle({...serviceMessage, text: '/close@OtherBot'});
+  assert.match(bridge.description(first), /open/);
+  await bridge.handle({...serviceMessage, text: '/close@OurBot'});
+  assert.match(bridge.description(first), /closed/);
+  assert.equal(sent.length, messagesBeforeClose);
+  assert.match(await bridge.action('reopen', first), /open/);
+  await assert.rejects(bridge.action('delete', first), /--confirm/);
+  const messagesBeforeDelete = sent.length;
+  await bridge.handle({chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: 7}, message_thread_id: 101, text: '/delete@OtherBot confirm'});
+  assert.equal(calls.filter(x => x === 'deleteForumTopic').length, 0);
+  await bridge.handle({chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: 7}, message_thread_id: 101, text: '/delete@OurBot confirm'});
+  assert.equal(sent.length, messagesBeforeDelete);
+  assert.equal(bridge.entries[first], undefined);
+  assert.equal(bridge.entries[second].topicId, 102);
+  assert.equal(calls.filter(x => x === 'deleteForumTopic').length, 1);
+});
+
+test('ambiguous topic creation stays pending until explicit recovery', {timeout: 6000}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-forum-pending-'));
+  const socket = join(dir, 'codex.sock');
+  const server = createServer();
+  const wss = new WebSocketServer({server});
+  const thread = '00000000-0000-4000-a000-000000000003';
+  let bridge, creates = 0;
+  t.after(async () => {
+    await bridge?.close();
+    for (const ws of wss.clients) ws.terminate();
+    wss.close();
+    server.close();
+    await rm(dir, {recursive: true, force: true});
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  wss.on('connection', ws => ws.on('message', raw => {
+    const {id, method, params} = JSON.parse(raw);
+    if (method === 'initialize') ws.send(JSON.stringify({id, result: {}}));
+    if (method === 'thread/resume') ws.send(JSON.stringify({id, result: {thread: {id: params.threadId}}}));
+  }));
+  const options = {api: async method => {
+    if (method === 'createForumTopic') { creates++; throw new Error('network timeout'); }
+    return true;
+  }, owner: 7, group: -1001234567890, tokenId: '99', socketPath: socket, dir};
+  bridge = new ForumBridge(options);
+  await bridge.start();
+  await assert.rejects(controlRequest('attach', thread, undefined, false, bridge.controlPath), /recover/);
+  await bridge.close();
+  bridge = new ForumBridge(options);
+  await bridge.start();
+  await assert.rejects(controlRequest('attach', thread, undefined, false, bridge.controlPath), /recover/);
+  assert.equal(creates, 1);
+  await assert.rejects(bridge.action('recover', thread, 777), /--confirm/);
+  assert.match(await bridge.action('recover', thread, 777, true), /\/777/);
+  assert.equal(bridge.entries[thread].topicId, 777);
+});

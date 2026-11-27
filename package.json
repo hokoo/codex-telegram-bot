@@ -1,0 +1,15 @@
+{
+  "name": "codex-telegram-bot",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "scripts": {
+    "start": "flock -n -E 75 .bot.lock node --env-file=.env bot.js",
+    "test": "node --test bot.test.js"
+  },
+  "dependencies": {
+    "ws": "^8.23.0"
+  }
+}

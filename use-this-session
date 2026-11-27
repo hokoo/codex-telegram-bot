@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+thread=${CODEX_THREAD_ID:-}
+if [[ ! $thread =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+    echo 'Run this command from the desired Codex session. CODEX_THREAD_ID is required.' >&2
+    exit 1
+fi
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+group=${TELEGRAM_GROUP_ID:-}
+if [[ -z $group && -f .env ]]; then
+    group=$(sed -n 's/^TELEGRAM_GROUP_ID=//p' .env | tail -1)
+fi
+if [[ -n $group ]]; then
+    action=${1:-attach}
+    case "$action" in
+        attach|status|close|reopen|delete|recover) ;;
+        *) echo 'Available actions: close, reopen, delete --confirm, recover TOPIC_ID --confirm, status' >&2; exit 2 ;;
+    esac
+    node ./bot.js --control "$action" "$thread" "${@:2}"
+    exit
+fi
+if (($#)); then
+    echo 'Set TELEGRAM_GROUP_ID to manage forum topics.' >&2
+    exit 2
+fi
+tmp=$(mktemp .bridge-thread.XXXXXXXX)
+trap 'rm -f -- "$tmp"' EXIT
+printf '%s\n' "$thread" > "$tmp"
+mv -fT -- "$tmp" .bridge-thread
+printf 'Selected session %s. Run /status in Telegram to see the active session.\n' "$thread"

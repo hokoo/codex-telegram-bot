@@ -1,0 +1,14 @@
+.env
+node_modules/
+.offset-*
+.bot.lock
+
+.bridge-thread
+.bridge-thread.*
+.forum-*.json
+.forum-*.json.*.tmp
+.forum-control.sock
+.questions-*.json
+.questions-*.json.*.tmp
+
+.idea/
