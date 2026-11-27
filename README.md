@@ -1,8 +1,41 @@
-# Local Codex in Telegram
+# Codex Telegram Bridge
 
-A single-user Telegram bot for local Codex sessions. In private chat mode, the bot connects to one selected session. Set `TELEGRAM_GROUP_ID` to link selected sessions to separate topics in one forum group.
+Start a task in the Codex terminal and follow it from your phone. This bot connects Telegram to the same local Codex session so you can read progress and replies, send follow-up tasks, and answer questions while Codex works.
+
+The bot runs on the same machine as Codex. It polls Telegram over an outbound connection and talks to the local Codex daemon through a Unix socket. Messages from your Telegram account go into the linked session's queue. When Codex asks a question, replying to that question in Telegram sends your answer directly to the active turn. Keep the machine and bot running to receive updates. Setup requires a Telegram bot token and an existing Codex installation, with no webhook or public server.
+
+Choose a **private chat** for one session or a **Telegram forum group** with a separate topic for each linked session. In both modes, the bot accepts tasks from the configured Telegram account.
+
+## Requirements
+
+- **Node.js 22.16 or later** with npm for installing dependencies and running the bot.
+- **Codex CLI** with `queue` and `app-server daemon version`. The bot and Codex must run on the same machine under the same OS account, with access to the same local daemon over a Unix socket. Codex 0.172.0 is the tested version.
+- **Shell tools** include Bash and util-linux `flock` for the startup lock. The session helper uses GNU `mv -T` when switching private chat sessions.
+- **Telegram** requires a bot token from BotFather, your numeric Telegram user ID, and outbound HTTPS access to the Bot API. The bot uses `getUpdates` for long polling, so its token must have no active webhook.
+- **Forum mode** also requires a Telegram supergroup with topics enabled, its numeric group ID, and a bot that can post and manage topics. Deleting topics also requires permission to delete messages.
+
+### Platform compatibility
+
+| Platform | Status |
+| --- | --- |
+| Ubuntu 20.04 on WSL2, x86-64 | Verified with Node.js 24.13.1 and Codex 0.172.0, including live Telegram question replies. Run the bot and Codex inside the same WSL distribution and keep the clone on its Linux filesystem. |
+| Debian 12 in Docker, x86-64 | All 12 tests passed with Node.js 22.16.0 and Codex 0.172.0. The suite uses a simulated Telegram API and temporary Unix sockets. |
+| Other Linux distributions and ARM64 | Expected to work when the requirements above are met. Runtime testing is still pending. |
+| macOS | The documented commands use util-linux `flock` and GNU `mv -T`. The stock macOS tools require substitutions. Runtime testing is still pending. |
+| Native Windows | The current launch scripts require Bash and Linux utilities. Use the WSL2 setup above. |
+
+[Codex App Server transports](https://learn.chatgpt.com/docs/app-server) · [util-linux flock](https://github.com/util-linux/util-linux/blob/master/sys-utils/flock.1.adoc) · [GNU mv](https://www.gnu.org/software/coreutils/manual/html_node/mv-invocation.html)
 
 ## First run
+
+From a fresh clone, install dependencies and create your configuration file.
+
+```sh
+npm ci
+install -m 600 .env.example .env
+```
+
+If the local Codex daemon is stopped, run `codex app-server daemon start`. Use the same daemon for the bot and terminal sessions.
 
 1. Create a bot with `/newbot` in [@BotFather](https://t.me/BotFather). Open a private chat with the new bot and press **Start**.
 2. Set `TELEGRAM_BOT_TOKEN` in `.env`. For private chat mode, set `BRIDGE_THREAD_ID` to the UUID of the Codex session you want to use. Run `printenv CODEX_THREAD_ID` from that session to find it.
@@ -15,9 +48,9 @@ A single-user Telegram bot for local Codex sessions. In private chat mode, the b
 4. Run `npm start` and leave the process running.
 5. Send `/status` to see the connected session UUID. Send “Reply with hello” to test both directions. The bot reacts with ✍ when Codex accepts your message into its queue.
 
-## Switch sessions in WSL
+## Switch sessions in private chat
 
-Open the desired Codex session and ask Codex to **connect this chat to Telegram**, or run `/home/itron/reps/codex-telegram-bot/use-this-session` from the session. The running bot picks up the selection. Send `/status` in Telegram to verify the connected session UUID.
+In the Codex session you want to link, ask the agent to run `use-this-session` from your clone of this project. The helper reads that session's `CODEX_THREAD_ID` and the running bot picks up the selection. Send `/status` in Telegram to verify the connected session UUID.
 
 The bot saves the selection in `.bridge-thread` for future launches and uses `BRIDGE_THREAD_ID` from `.env` until the first selection. Restart the bot with Ctrl+C and `npm start` after updating its code.
 
@@ -28,7 +61,7 @@ The bot saves the selection in `.bridge-thread` for future launches and uses `BR
    - Start the bot with `npm start` while `TELEGRAM_GROUP_ID` is unset. From your own account, send `/whereami` or `/whereami@YourBotUsername` in the group. The bot returns `TELEGRAM_GROUP_ID` and prompts you to enable topics if needed.
    - With a group message link such as `https://t.me/c/1234567890/42`, take the number immediately after `/c/`. Add `1000000000000` and negate the result. In this example, the group ID is `-1001234567890`. Verify that the link points to the intended group.
 3. Stop the private chat process if it is running, set `TELEGRAM_GROUP_ID` in `.env`, and run `npm start`. Forum mode starts with explicitly linked sessions and uses its own registry.
-4. From the desired Codex session, run `/home/itron/reps/codex-telegram-bot/use-this-session` or ask Codex to **connect this chat to Telegram**. The helper prints the topic link. Running it again from the same session returns the existing link, including after a bot restart.
+4. In the Codex session you want to link, ask the agent to run `use-this-session` from your clone. The helper prints the topic link. Running it again from the same session returns the existing link, including after a bot restart.
 
 Messages from the owner in a linked topic enter that session's queue. Codex replies appear in the corresponding topic. Commands and prompts are scoped to the configured group and owner, and prompts require a linked topic. Run `/status` in a topic to see its Codex session UUID, link, and connection status. Run `/whereami` to see the group and topic IDs.
 
@@ -47,19 +80,6 @@ Codex sends non-blocking questions from `request_user_input_async` as separate m
 The `.questions-<bot-id>.json` file stores mappings between questions and Telegram message IDs with permissions set to `0600`. The mappings survive bot restarts and store question metadata only. If a question or answer has an unknown delivery status, check the Codex turn before retrying. After updating Codex, run `npm test` and verify the route in a separate session. Ask for two non-blocking questions and answer the second first to confirm that the first stays open.
 
 The bot forwards new replies while connected. Codex retains the history generated while the bot is disconnected. Restart the bridge after restarting the Codex daemon. If a task submission fails with an uncertain result, check the queue and session history before sending it again.
-
-## Install in another directory
-
-Use Linux with `flock`, Node.js 22.16 or later, and Codex CLI with the `queue` and `app-server daemon version` commands. Tested with Codex 0.172.0 and Node.js 24.13.1. Run the bot as the same Linux user who runs Codex.
-
-```sh
-npm ci
-install -m 600 .env.example .env
-```
-
-Configure `.env` as described above. If the daemon is stopped, run `codex app-server daemon start`. The terminal and bot must use the same daemon.
-
-The bot receives Telegram updates by long polling. Use a dedicated bot token with `getUpdates` available. The process discovers the Unix socket using `codex app-server daemon version` and subscribes to selected sessions using `thread/resume`. [Codex App Server](https://learn.chatgpt.com/docs/app-server) · [Telegram Bot API](https://core.telegram.org/bots/api#getupdates)
 
 ## Tests
 
