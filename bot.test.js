@@ -973,6 +973,23 @@ test('uncertain topic edit converges after restart and already-applied edit conf
   bridge.stopWatch(third);
 });
 
+test('only the bot’s own rename notice in a linked forum topic is deleted', async () => {
+  const group = -1001234567890;
+  const calls = [];
+  const bridge = new ForumBridge({api: async (method, body) => calls.push([method, body]), owner: 7, group, tokenId: '99'});
+  bridge.entries['00000000-0000-4000-a000-000000000043'] = {state: 'open', topicId: 403, title: 'Project'};
+  const notice = {chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: 99, is_bot: true},
+    message_thread_id: 403, message_id: 445, forum_topic_edited: {name: '🟢 Project'}};
+  await bridge.handle(notice);
+  await bridge.handle({...notice, from: {id: 111, is_bot: true}});
+  await bridge.handle({...notice, from: {id: 222, is_bot: false}});
+  await bridge.handle({...notice, chat: {...notice.chat, id: group - 1}});
+  await bridge.handle({...notice, message_thread_id: 404});
+  await bridge.handle({...notice, forum_topic_edited: {icon_custom_emoji_id: '123'}});
+  await bridge.handle({...notice, forum_topic_edited: undefined, text: 'renamed the topic to'});
+  assert.deepEqual(calls, [['deleteMessage', {chat_id: group, message_id: 445}]]);
+});
+
 test('manual topic rename during activity edit retains the new title', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'tg-edit-rename-'));
   t.after(() => rm(dir, {recursive: true, force: true}));

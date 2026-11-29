@@ -519,8 +519,18 @@ export class ForumBridge {
 
   async handle(message) {
     if (message?.data !== undefined && message?.message) return this.handleCallback(message);
-    if (message?.from?.id !== this.owner || message.from.is_bot || message?.chat?.id !== this.group ||
-        message.chat.type !== 'supergroup') return;
+    if (message?.chat?.id !== this.group || message.chat.type !== 'supergroup') return;
+    if (message.from?.is_bot && message.from.id === Number(this.tokenId) && message.chat.is_forum &&
+        message.forum_topic_edited?.name && topicId(message.message_thread_id) &&
+        Object.values(this.entries).some(entry => entry.topicId === message.message_thread_id)) {
+      try {
+        await this.api('deleteMessage', { chat_id: this.group, message_id: message.message_id }, { noRetry: true });
+      } catch (err) {
+        console.error(`Could not delete topic rename notice ${message.message_id}: ${err.message}`);
+      }
+      return;
+    }
+    if (message.from?.id !== this.owner || message.from.is_bot) return;
     const text = addressedText(message.text, this.botUsername);
     if (text === null) return;
     const id = message.message_thread_id;
