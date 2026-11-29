@@ -342,6 +342,64 @@ export function parseGroupId(raw) {
   return id;
 }
 
+export async function listSessions(socketPath, includedThreadIds) {
+  const ws = new WebSocket(`ws+unix://${socketPath}:/`, { handshakeTimeout: 10000 });
+  let nextId = 1;
+  const pending = new Map();
+  ws.on('message', raw => {
+    let message;
+    try { message = JSON.parse(raw); } catch { return; }
+    if (!message || typeof message !== 'object' || message.method !== undefined) return;
+    const request = pending.get(message.id);
+    if (!request) return;
+    pending.delete(message.id);
+    if (message.error) request.reject(new Error(message.error.message || 'Codex RPC failed'));
+    else request.resolve(message.result);
+  });
+  ws.on('close', () => {
+    for (const request of pending.values()) request.reject(new Error('Connection to Codex closed'));
+    pending.clear();
+  });
+  ws.on('error', err => {
+    for (const request of pending.values()) request.reject(err);
+    pending.clear();
+  });
+  const rpc = (method, params) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    try { ws.send(JSON.stringify({ id, method, params })); }
+    catch (err) { pending.delete(id); reject(err); }
+  });
+  const timeout = setTimeout(() => ws.terminate(), 30000);
+  try {
+    await once(ws, 'open');
+    await rpc('initialize', { clientInfo: { name: 'codex_telegram_bridge', version: '1' } });
+    ws.send(JSON.stringify({ method: 'initialized' }));
+    const sessions = [];
+    const cursors = new Set();
+    let cursor;
+    do {
+      const page = await rpc('thread/list', {
+        currentAccountOnly: true, archived: false, sortKey: 'updated_at', sortDirection: 'desc', limit: 100,
+        ...(includedThreadIds ? { includedThreadIds } : {}),
+        ...(cursor ? { cursor } : {}),
+      });
+      if (!Array.isArray(page?.data) || (page.nextCursor != null && typeof page.nextCursor !== 'string'))
+        throw new Error('Invalid Codex session list');
+      sessions.push(...page.data);
+      cursor = page.nextCursor;
+      if (cursor && cursors.has(cursor)) throw new Error('Repeated Codex session cursor');
+      if (cursor) cursors.add(cursor);
+    } while (cursor);
+    return [...new Map(sessions.map(thread => [thread.id, thread])).values()]
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  } finally {
+    clearTimeout(timeout);
+    for (const request of pending.values()) request.reject(new Error('Connection to Codex closed'));
+    ws.terminate();
+  }
+}
+
 export async function handleMessage(message, owner, thread, enqueue, reply, botUsername, questions, steer) {
   const text = addressedText(message?.text, botUsername);
   if (text === null) return;
@@ -369,8 +427,8 @@ export async function handleMessage(message, owner, thread, enqueue, reply, botU
   }
 }
 
-const updates = (api, offset) => api('getUpdates', {
-  offset, timeout: 30, allowed_updates: ['message'],
+const updates = (api, offset, callbacks = false) => api('getUpdates', {
+  offset, timeout: 30, allowed_updates: callbacks ? ['message', 'callback_query'] : ['message'],
 });
 
 async function discoverId(api) {
@@ -389,8 +447,8 @@ async function discoverId(api) {
   }
 }
 
-async function inbox(api, tokenId, handle) {
-  const file = new URL(`./.offset-${tokenId}`, import.meta.url);
+export async function inbox(api, tokenId, handle, dir = new URL('.', import.meta.url), callbacks = false) {
+  const file = new URL(`.offset-${tokenId}`, dir);
   const tmp = new URL(file.href + '.tmp');
   let offset;
   try {
@@ -401,7 +459,7 @@ async function inbox(api, tokenId, handle) {
     if (err.code !== 'ENOENT') throw err;
   }
   for (;;) {
-    const batch = await updates(api, offset);
+    const batch = await updates(api, offset, callbacks);
     // An empty poll has acknowledged the previous offset on Telegram's side.
     if (!batch.length) offset = undefined;
     for (const update of batch) {
@@ -409,7 +467,7 @@ async function inbox(api, tokenId, handle) {
       // Record before submitting: restarting must never execute a task twice.
       await writeFile(tmp, JSON.stringify({ offset, time: Date.now() }), { mode: 0o600 });
       await rename(tmp, file);
-      await handle(update.message);
+      await handle(update.callback_query || update.message);
     }
   }
 }
@@ -440,7 +498,7 @@ async function main() {
     if (!socketPath) throw new Error('Run codex app-server daemon start');
     const bridge = new ForumBridge({ api, owner, group: groupId, tokenId: token.split(':')[0], socketPath, botUsername });
     await bridge.start();
-    await inbox(api, token.split(':')[0], m => bridge.handle(m));
+    await inbox(api, token.split(':')[0], m => bridge.handle(m), undefined, true);
     return;
   }
   const thread = process.env.BRIDGE_THREAD_ID || '';

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { WebSocketServer } from 'ws';
-import { handleMessage, parseGroupId, QuestionReplies, queuePrompt, sendText, watch } from './bot.js';
+import { handleMessage, inbox, listSessions, parseGroupId, QuestionReplies, queuePrompt, sendText, watch } from './bot.js';
 import { ForumBridge, controlRequest, topicLink, topicTitle } from './forum.js';
 
 const execAsync = promisify(execFile);
@@ -206,7 +206,7 @@ test('forum question replies stay in their bound topic and survive a bot restart
   bridge.entries = {[first]: {state: 'open', topicId: 101}, [second]: {state: 'open', topicId: 102}};
   bridge.watchers.set(first, {steer: async (...args) => { steers.push(args); return {turnId: args[1]}; }});
   bridge.watchers.set(second, {steer: async (...args) => { steers.push(args); return {turnId: args[1]}; }});
-  const message = {chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: owner},
+  const message = {chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: owner}, is_topic_message: true,
     message_thread_id: 102, message_id: 503, text: 'Second answer', reply_to_message: {message_id: 201}};
   await bridge.handle({...message, from: {id: 8}});
   await bridge.handle({...message, chat: {id: group + 1, type: 'supergroup', is_forum: true}});
@@ -531,4 +531,142 @@ test('ambiguous topic creation stays pending until explicit recovery', {timeout:
   await assert.rejects(bridge.action('recover', thread, 777), /--confirm/);
   assert.match(await bridge.action('recover', thread, 777, true), /\/777/);
   assert.equal(bridge.entries[thread].topicId, 777);
+});
+
+test('forum inbox accepts callbacks and records their offset before handling', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-panel-inbox-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const group = -1001234567890;
+  const callback = { id: 'button', data: 'panel:0', from: { id: 7 },
+    message: { message_id: 200, chat: { id: group, type: 'supergroup', is_forum: true } } };
+  const calls = [], handled = [], sent = [];
+  const api = async (method, body) => {
+    if (method === 'answerCallbackQuery') { assert.equal(body.callback_query_id, 'button'); return true; }
+    if (method === 'sendMessage') { sent.push(body); return { message_id: 201 }; }
+    assert.equal(method, 'getUpdates');
+    calls.push(body);
+    if (calls.length === 1) return [{ update_id: 40, callback_query: callback }];
+    throw new Error('stop polling');
+  };
+  const bridge = new ForumBridge({ api, owner: 7, group, tokenId: '99', socketPath: '', dir });
+  bridge.panels.set(200, [{ type: 'new' }]);
+  await assert.rejects(inbox(api, '99', async update => {
+    handled.push(update);
+    assert.equal(JSON.parse(await readFile(join(dir, '.offset-99'), 'utf8')).offset, 41);
+    await bridge.handle(update);
+  }, new URL(`file://${dir}/`), true), /stop polling/);
+  assert.deepEqual(handled, [callback]);
+  assert.deepEqual(calls[0].allowed_updates, ['message', 'callback_query']);
+  assert.equal(calls[1].offset, 41);
+  assert.match(sent[0].text, /пока недоступно/);
+});
+
+test('forum panel lists account sessions, validates buttons and reuses or reopens topics', { timeout: 10000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-panel-'));
+  const socket = join(dir, 'codex.sock');
+  const server = createServer();
+  const wss = new WebSocketServer({ server });
+  const group = -1001234567890, owner = 7;
+  const ids = Array.from({ length: 7 }, (_, i) => `00000000-0000-4000-a000-${String(i + 1).padStart(12, '0')}`);
+  const statuses = ['active', 'active', 'idle', 'notLoaded', 'systemError', 'idle', 'active'];
+  const sessions = ids.map((id, i) => ({ id, name: `Session ${i + 1}`, cwd: `/projects/project-${i + 1}`,
+    updatedAt: 100 - i, status: statuses[i] === 'active' ? { type: 'active', activeFlags: i === 0 ? ['waitingOnUserInput'] : [] } : { type: statuses[i] } }));
+  const rpc = [], calls = [], sent = [];
+  let available = true;
+  let bridge;
+  t.after(async () => {
+    await bridge?.close();
+    for (const ws of wss.clients) ws.terminate();
+    wss.close(); server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  wss.on('connection', ws => ws.on('message', raw => {
+    const { id, method, params } = JSON.parse(raw);
+    rpc.push({ method, params });
+    if (method === 'initialized') return;
+    const result = method === 'initialize' ? {} : method === 'thread/list' ? {
+      data: params.includedThreadIds ? available ? sessions.filter(thread => params.includedThreadIds.includes(thread.id)) : [] :
+        params.cursor ? sessions.slice(4) : sessions.slice(0, 5),
+      nextCursor: params.includedThreadIds || params.cursor ? null : 'next',
+    } : method === 'thread/resume' ? { thread: { id: params.threadId, name: 'Session 1' } } : {};
+    ws.send(JSON.stringify({ id, result }));
+  }));
+  const api = async (method, body) => {
+    calls.push({ method, body });
+    if (method === 'sendMessage') {
+      const message = { ...body, message_id: 200 + sent.length };
+      sent.push(message);
+      return message;
+    }
+    if (method === 'createForumTopic') return { message_thread_id: 101 };
+    return true;
+  };
+  bridge = new ForumBridge({ api, owner, group, tokenId: '99', socketPath: socket, dir, botUsername: 'OurBot' });
+  const listed = await listSessions(socket);
+  assert.deepEqual(listed.map(thread => thread.id), ids);
+  assert.ok(rpc.filter(request => request.method === 'thread/list').every(request =>
+    request.params.currentAccountOnly === true && request.params.archived === false &&
+    request.params.sortKey === 'updated_at' && request.params.sourceKinds === undefined));
+  assert.equal(rpc.some(request => request.method === 'thread/resume'), false);
+  const general = { chat: { id: group, type: 'supergroup', is_forum: true }, from: { id: owner } };
+  const beforePanel = rpc.length;
+  await bridge.handle({ ...general, text: '/start@OurBot' });
+  assert.equal(sent[0].message_thread_id, undefined);
+  assert.equal(sent[0].reply_markup.inline_keyboard.flat().length, 4);
+  assert.equal(rpc.length, beforePanel);
+  const button = (message, label) => message.reply_markup.inline_keyboard.flat().find(item => item.text.includes(label)).callback_data;
+  const click = (message, data, from = owner, chat = general.chat, messageId = message.message_id) =>
+    bridge.handle({ id: `callback-${calls.length}`, data, from: { id: from },
+      message: { chat, message_id: messageId } });
+  await click(sent[0], button(sent[0], 'Все'), 8);
+  assert.match(calls.at(-1).body.text, /устарела/);
+  assert.equal(sent.length, 1);
+  await click(sent[0], button(sent[0], 'Все'), owner, { ...general.chat, id: group + 1 });
+  await click(sent[0], button(sent[0], 'Все'), owner, general.chat, 999);
+  assert.equal(sent.length, 1);
+  await click(sent[0], 'panel:999');
+  assert.match(calls.at(-1).body.text, /устарела/);
+  await click(sent[0], 'panel:00');
+  assert.match(calls.at(-1).body.text, /устарела/);
+  assert.equal(rpc.some(request => request.method === 'thread/resume'), false);
+  await click(sent[0], button(sent[0], 'Все'));
+  const listMessage = sent.at(-1);
+  assert.match(listMessage.reply_markup.inline_keyboard[1][0].text, /ждёт ответа.*Session 1.*project-1/);
+  assert.match(listMessage.reply_markup.inline_keyboard[5][0].text, /ошибка.*Session 5/);
+  await click(listMessage, button(listMessage, 'Дальше'));
+  assert.match(sent.at(-1).text, /2\/2/);
+  assert.match(sent.at(-1).reply_markup.inline_keyboard[1][0].text, /Session 6/);
+  await click(sent[0], button(sent[0], 'Активные'));
+  assert.match(sent.at(-1).text, /активные/);
+  assert.equal(sent.at(-1).reply_markup.inline_keyboard.flat().some(item => item.text.includes('Session 5')), false);
+  await click(sent[0], button(sent[0], 'Неактивные'));
+  assert.match(sent.at(-1).text, /неактивные/);
+  assert.equal(sent.at(-1).reply_markup.inline_keyboard.flat().some(item => item.text.includes('Session 1')), false);
+  await bridge.handle({ ...general, text: 'покажи сессии', message_thread_id: 777,
+    reply_to_message: { message_id: 1 } });
+  assert.equal(sent.at(-1).message_thread_id, undefined);
+  await bridge.handle({ ...general, text: '/sessions@OurBot', message_thread_id: 1 });
+  assert.equal(sent.at(-1).reply_markup.inline_keyboard.flat().length, 4);
+  available = false;
+  await click(listMessage, button(listMessage, 'Session 1'));
+  assert.match(sent.at(-1).text, /больше недоступна/);
+  assert.equal(calls.filter(call => call.method === 'createForumTopic').length, 0);
+  available = true;
+  await click(listMessage, button(listMessage, 'Session 1'));
+  assert.equal(calls.filter(call => call.method === 'createForumTopic').length, 1);
+  assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].url, topicLink(group, 101));
+  await click(listMessage, button(listMessage, 'Session 1'));
+  assert.equal(calls.filter(call => call.method === 'createForumTopic').length, 1);
+  await bridge.action('close', ids[0]);
+  await click(listMessage, button(listMessage, 'Session 1'));
+  const confirmation = sent.at(-1);
+  assert.match(confirmation.text, /Открыть снова/);
+  assert.equal(calls.filter(call => call.method === 'reopenForumTopic').length, 0);
+  await click(confirmation, button(confirmation, 'Открыть тему снова'));
+  assert.equal(calls.filter(call => call.method === 'reopenForumTopic').length, 1);
+  assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].url, topicLink(group, 101));
+  await click(sent[0], button(sent[0], 'Новая сессия'));
+  assert.match(sent.at(-1).text, /пока недоступно/);
 });

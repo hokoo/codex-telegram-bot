@@ -1,14 +1,28 @@
 import { createConnection, createServer } from 'node:net';
 import { lstat, chmod, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { addressedText, QuestionReplies, queueTelegramPrompt, sendText, watch } from './bot.js';
+import { addressedText, listSessions, QuestionReplies, queueTelegramPrompt, sendText, watch } from './bot.js';
 
 const directory = fileURLToPath(new URL('.', import.meta.url));
 const controlPath = join(directory, '.forum-control.sock');
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const topicId = id => Number.isSafeInteger(id) && id > 1;
+const general = (message, entries = {}) => message.message_thread_id == null || message.message_thread_id === 1 ||
+  (!!message.reply_to_message && message.is_topic_message !== true &&
+    (message.is_topic_message === false || !Object.values(entries).some(entry => entry.topicId === message.message_thread_id)));
+const sessionStatus = thread => {
+  const status = thread.status;
+  if (status?.type === 'active') return status.activeFlags?.includes('waitingOnApproval') ? '⏳ ждёт подтверждения' :
+    status.activeFlags?.includes('waitingOnUserInput') ? '⏳ ждёт ответа' : '🟢 работает';
+  return { idle: '⚪ бездействует', notLoaded: '⚪ не загружена', systemError: '🔴 ошибка' }[status?.type] || '🔴 статус неизвестен';
+};
+const sessionLabel = thread => {
+  const name = typeof thread.name === 'string' && thread.name.trim() ? thread.name.trim() : `Codex ${thread.id.slice(0, 8)}`;
+  const project = typeof thread.cwd === 'string' ? basename(thread.cwd) : '';
+  return `${[...name.replace(/\s+/g, ' ')].slice(0, 45).join('')}${project ? ` · ${[...project].slice(0, 25).join('')}` : ''}`;
+};
 
 export function topicLink(group, id) {
   return `https://t.me/c/${-group - 1_000_000_000_000}/${id}`;
@@ -33,6 +47,7 @@ export class ForumBridge {
     this.entries = {};
     this.watchers = new Map();
     this.lock = Promise.resolve();
+    this.panels = new Map();
   }
 
   async save() {
@@ -181,18 +196,117 @@ export class ForumBridge {
     });
   }
 
+  async sendPanel(text, rows, offered) {
+    const sent = await this.api('sendMessage', { chat_id: this.group, text,
+      reply_markup: { inline_keyboard: rows } });
+    if (!Number.isSafeInteger(sent?.message_id)) throw new Error('Telegram did not return the panel message ID');
+    this.panels.set(sent.message_id, offered);
+    if (this.panels.size > 100) this.panels.delete(this.panels.keys().next().value);
+  }
+
+  async newSession() {
+    await sendText(this.api, this.group, 'Создание сессий пока недоступно.');
+  }
+
+  async offerReopen(id, entry) {
+    await this.sendPanel(`Тема закрыта: ${entry.title || `Codex ${id.slice(0, 8)}`}. Открыть снова?`,
+      [[{ text: 'Открыть тему снова', callback_data: 'panel:0' }]], [{ type: 'reopen', id }]);
+  }
+
+  async panel(filter, page = 0) {
+    const offered = [];
+    const button = (text, action) => {
+      offered.push(action);
+      return { text, callback_data: `panel:${offered.length - 1}` };
+    };
+    const rows = [[button('Активные', { type: 'list', filter: 'active', page: 0 }),
+      button('Неактивные', { type: 'list', filter: 'inactive', page: 0 }),
+      button('Все', { type: 'list', filter: 'all', page: 0 })]];
+    if (!filter) {
+      rows.push([button('Новая сессия', { type: 'new' })]);
+      return this.sendPanel('Сессии Codex. Выбери раздел:', rows, offered);
+    }
+    const sessions = (await listSessions(this.socketPath)).filter(thread => uuid.test(thread.id) &&
+      (filter === 'all' || (filter === 'active' ? thread.status?.type === 'active' :
+        ['idle', 'notLoaded'].includes(thread.status?.type))));
+    const pageCount = Math.max(1, Math.ceil(sessions.length / 5));
+    page = Math.max(0, Math.min(page, pageCount - 1));
+    for (const thread of sessions.slice(page * 5, page * 5 + 5))
+      rows.push([button(`${sessionStatus(thread)} ${sessionLabel(thread)}`, { type: 'select', id: thread.id })]);
+    const navigation = [];
+    if (page) navigation.push(button('◀ Назад', { type: 'list', filter, page: page - 1 }));
+    if (page + 1 < pageCount) navigation.push(button('Дальше ▶', { type: 'list', filter, page: page + 1 }));
+    if (navigation.length) rows.push(navigation);
+    rows.push([button('Новая сессия', { type: 'new' })]);
+    await this.sendPanel(`Сессии Codex · ${ { active: 'активные', inactive: 'неактивные', all: 'все' }[filter] } · ${page + 1}/${pageCount}\n${sessions.length ? 'Выбери сессию:' : 'Сессий в этой категории нет.'}`, rows, offered);
+  }
+
+  async handleCallback(callback) {
+    const authorized = callback?.from?.id === this.owner && !callback.from.is_bot &&
+      callback.message?.chat?.id === this.group && callback.message.chat.type === 'supergroup' &&
+      callback.message.chat.is_forum === true && general(callback.message, this.entries);
+    const offered = authorized && this.panels.get(callback.message.message_id);
+    const index = /^panel:(\d+)$/.exec(callback.data || '');
+    const action = index && callback.data === `panel:${Number(index[1])}` && offered?.[Number(index[1])];
+    try { await this.api('answerCallbackQuery', {
+      callback_query_id: callback.id, ...(action ? {} : { text: 'Кнопка устарела. Открой /sessions снова.' }),
+    }, { noRetry: true }); }
+    catch (err) { console.error(`Could not acknowledge panel button: ${err.message}`); }
+    if (!action) return;
+    try {
+      if (action.type === 'list') return await this.panel(action.filter, action.page);
+      if (action.type === 'new') return await this.newSession();
+      if (!(await listSessions(this.socketPath, [action.id])).some(thread => thread.id === action.id))
+        return await sendText(this.api, this.group, 'Сессия больше недоступна в текущем аккаунте. Открой /sessions снова.');
+      if (action.type === 'select') {
+        const entry = this.entries[action.id];
+        if (entry?.state === 'closed') {
+          await this.offerReopen(action.id, entry);
+          return;
+        }
+        if (entry && entry.state !== 'open') return await sendText(this.api, this.group, `Тема в состоянии ${entry.state}. Проверь её перед повтором.`);
+      }
+      const result = action.type === 'reopen' ? await this.action('reopen', action.id) : await this.attach(action.id);
+      const entry = this.entries[action.id];
+      if (entry?.state === 'closed') {
+        await this.offerReopen(action.id, entry);
+        return;
+      }
+      await this.api('sendMessage', { chat_id: this.group, text: `Сессия: ${result}`,
+        ...(entry?.state === 'open' ? { reply_markup: { inline_keyboard: [[{
+          text: 'Открыть тему', url: topicLink(this.group, entry.topicId),
+        }]] } } : {}),
+      });
+    } catch (err) {
+      console.error(`Could not use session panel: ${err.message}`);
+      try { await sendText(this.api, this.group, 'Не удалось выполнить действие. Проверь Codex и состояние темы перед повтором.'); }
+      catch (sendErr) { console.error(`Could not deliver panel error: ${sendErr.message}`); }
+    }
+  }
+
   async handle(message) {
+    if (message?.data !== undefined && message?.message) return this.handleCallback(message);
     if (message?.from?.id !== this.owner || message.from.is_bot || message?.chat?.id !== this.group ||
         message.chat.type !== 'supergroup') return;
     const text = addressedText(message.text, this.botUsername);
     if (text === null) return;
     const id = message.message_thread_id;
     const reply = async value => {
-      try { await sendText(this.api, this.group, value, id); }
+      try { await sendText(this.api, this.group, value, general(message, this.entries) ? undefined : id); }
       catch (err) { console.error(`Could not deliver a reply to topic ${id || 'General'}: ${err.message}`); }
     };
-    if (text === '/whereami') return reply(`TELEGRAM_GROUP_ID=${this.group}${message.chat.is_forum ? id ? `, topic ${id}` : '' : '. Enable topics in the group.'}`);
+    if (text === '/whereami') return reply(`TELEGRAM_GROUP_ID=${this.group}${message.chat.is_forum ? !general(message, this.entries) ? `, topic ${id}` : '' : '. Enable topics in the group.'}`);
     if (!message.chat.is_forum) return;
+    if (general(message, this.entries)) {
+      if (!text?.trim() || text.startsWith('/') && !['/start', '/sessions'].includes(text)) return;
+      try { await this.panel(); }
+      catch (err) {
+        console.error(`Could not open session panel: ${err.message}`);
+        try { await sendText(this.api, this.group, 'Не удалось загрузить сессии Codex. Проверь локальный daemon.'); }
+        catch (sendErr) { console.error(`Could not deliver panel error: ${sendErr.message}`); }
+      }
+      return;
+    }
     const thread = Object.keys(this.entries).find(key => this.entries[key].topicId === id);
     if (thread && (message.forum_topic_closed || message.forum_topic_reopened)) {
       return this.serial(async () => {
