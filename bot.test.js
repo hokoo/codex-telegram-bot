@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { copyFile, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -528,9 +528,18 @@ test('ambiguous topic creation stays pending until explicit recovery', {timeout:
   await bridge.start();
   await assert.rejects(controlRequest('attach', thread, undefined, false, bridge.controlPath), /recover/);
   assert.equal(creates, 1);
+  bridge.creation = {state: 'binding', project: dir, thread, named: true};
+  bridge.projectOperation = {project: dir, thread};
+  await bridge.save();
   await assert.rejects(bridge.action('recover', thread, 777), /--confirm/);
-  assert.match(await bridge.action('recover', thread, 777, true), /\/777/);
+  await bridge.handle({chat: {id: options.group, type: 'supergroup', is_forum: true},
+    from: {id: 8}, message_thread_id: 777, text: `/recover ${thread}`});
+  assert.equal(bridge.entries[thread].state, 'creating');
+  await bridge.handle({chat: {id: options.group, type: 'supergroup', is_forum: true},
+    from: {id: 7}, message_thread_id: 777, text: `/recover ${thread}`});
   assert.equal(bridge.entries[thread].topicId, 777);
+  assert.equal(bridge.creation, null);
+  assert.equal(bridge.projectOperation, null);
 });
 
 test('forum inbox accepts callbacks and records their offset before handling', async t => {
@@ -558,7 +567,7 @@ test('forum inbox accepts callbacks and records their offset before handling', a
   assert.deepEqual(handled, [callback]);
   assert.deepEqual(calls[0].allowed_updates, ['message', 'callback_query']);
   assert.equal(calls[1].offset, 41);
-  assert.match(sent[0].text, /пока недоступно/);
+  assert.match(sent[0].text, /Не удалось|Нет доступных/);
 });
 
 test('forum panel lists account sessions, validates buttons and reuses or reopens topics', { timeout: 10000 }, async t => {
@@ -668,5 +677,329 @@ test('forum panel lists account sessions, validates buttons and reuses or reopen
   assert.equal(calls.filter(call => call.method === 'reopenForumTopic').length, 1);
   assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].url, topicLink(group, 101));
   await click(sent[0], button(sent[0], 'Новая сессия'));
-  assert.match(sent.at(-1).text, /пока недоступно/);
+  assert.match(sent.at(-1).text, /Нет доступных папок/);
+});
+
+test('new forum session survives repeated buttons, queues its first prompt, and tracks activity', {timeout: 10000}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-new-session-'));
+  const project = join(dir, 'default');
+  const recent = join(dir, 'recent');
+  await mkdir(project);
+  await mkdir(recent);
+  const socket = join(dir, 'codex.sock');
+  const server = createServer();
+  const wss = new WebSocketServer({server});
+  const thread = '00000000-0000-4000-a000-000000000099';
+  const group = -1001234567890;
+  const rpc = [], calls = [], sent = [], prompts = [];
+  let bridge, name, failTopic = true, failEdit = true, recentVisible = true;
+  t.after(async () => {
+    await bridge?.close();
+    for (const ws of wss.clients) ws.terminate();
+    wss.close(); server.close();
+    await rm(dir, {recursive: true, force: true});
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  wss.on('connection', ws => ws.on('message', raw => {
+    const {id, method, params} = JSON.parse(raw);
+    rpc.push({method, params});
+    if (method === 'initialized') return;
+    let result = {};
+    if (method === 'thread/list') result = {data: recentVisible ? [{id: '00000000-0000-4000-a000-000000000001', cwd: recent,
+      updatedAt: 1, status: {type: 'idle'}}] : [], nextCursor: null};
+    if (method === 'thread/start') result = {thread: {id: thread, cwd: params.cwd, status: {type: 'idle'}}};
+    if (method === 'thread/name/set') name = params.name;
+    if (method === 'thread/resume') result = {thread: {id: params.threadId, name, status: {type: 'idle'}}};
+    if (method === 'thread/read') result = {thread: {status: {type: 'idle'}}};
+    if (method === 'thread/queue/add') { prompts.push(params.input[0].text); result = {queuedSubmission: {id: 'queued'}}; }
+    ws.send(JSON.stringify({id, result}));
+  }));
+  const api = async (method, body) => {
+    calls.push({method, body});
+    if (method === 'sendMessage') {
+      const sentMessage = {...body, message_id: 200 + sent.length};
+      sent.push(sentMessage);
+      return sentMessage;
+    }
+    if (method === 'createForumTopic') {
+      if (failTopic) {
+        failTopic = false;
+        const error = new Error('topic creation refused');
+        error.definitive = true;
+        throw error;
+      }
+      return {message_thread_id: 303};
+    }
+    if (method === 'editForumTopic' && failEdit) {
+      failEdit = false;
+      const error = new Error('rate limited');
+      error.retryAfter = 1;
+      throw error;
+    }
+    return true;
+  };
+  const options = {api, owner: 7, group, tokenId: '99', socketPath: socket, dir,
+    botUsername: 'OurBot', defaultProjectDir: project};
+  bridge = new ForumBridge(options);
+  await bridge.start();
+  const general = {chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: 7}};
+  const click = (message, data) => bridge.handle({id: `callback-${calls.length}`, data, from: {id: 7},
+    message: {chat: general.chat, message_id: message.message_id}});
+  await bridge.handle({...general, text: '/sessions'});
+  const menu = sent.at(-1);
+  await Promise.all([click(menu, 'panel:3'), click(menu, 'panel:3')]);
+  const picker = sent.at(-2);
+  assert.match(picker.text, /default.*recent/s);
+  const repeatedPicker = sent.at(-1);
+  assert.notEqual(repeatedPicker.message_id, picker.message_id);
+  assert.equal(repeatedPicker.text, picker.text);
+  await Promise.all([click(picker, 'panel:0'), click(repeatedPicker, 'panel:1')]);
+  assert.equal(rpc.filter(x => x.method === 'thread/start').length, 1);
+  assert.equal(rpc.find(x => x.method === 'thread/start').params.cwd, project);
+  assert.equal(rpc.filter(x => x.method === 'thread/name/set').length, 1);
+  assert.equal(calls.filter(x => x.method === 'createForumTopic').length, 1);
+  assert.equal(calls.find(x => x.method === 'createForumTopic').body.name, '⚪ Codex · default');
+  assert.equal(bridge.creation.thread, thread);
+  const retryPanel = sent.at(-1);
+  assert.match(retryPanel.text, /Повтори привязку/);
+  await click(retryPanel, 'panel:0');
+  assert.equal(calls.filter(x => x.method === 'createForumTopic').length, 2);
+  assert.equal(rpc.filter(x => x.method === 'thread/name/set').length, 1);
+  assert.equal(bridge.creation, null);
+  assert.equal(bridge.entries[thread].topicId, 303);
+  await click(picker, 'panel:0');
+  await click(repeatedPicker, 'panel:1');
+  assert.equal(rpc.filter(x => x.method === 'thread/start').length, 1);
+  assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].url, topicLink(group, 303));
+  recentVisible = false;
+  await click(menu, 'panel:3');
+  assert.match(sent.at(-1).text, /default/);
+  assert.doesNotMatch(sent.at(-1).text, /recent/);
+  await bridge.handle({...general, message_thread_id: 303, message_id: 501, text: 'first real prompt'});
+  assert.deepEqual(prompts, ['first real prompt']);
+  for (const ws of wss.clients) ws.send(JSON.stringify({method: 'thread/status/changed',
+    params: {threadId: thread, status: {type: 'active', activeFlags: []}}}));
+  for (const ws of wss.clients) ws.send(JSON.stringify({method: 'thread/status/changed',
+    params: {threadId: thread, status: {type: 'active', activeFlags: ['waitingOnApproval']}}}));
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.deepEqual(calls.filter(x => x.method === 'editForumTopic').map(x => x.body.name), ['🟢 Codex · default']);
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  assert.deepEqual(calls.filter(x => x.method === 'editForumTopic').map(x => x.body.name),
+    ['🟢 Codex · default', '🟢 Codex · default']);
+  for (const ws of wss.clients) ws.send(JSON.stringify({method: 'thread/status/changed',
+    params: {threadId: thread, status: {type: 'idle'}}}));
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.deepEqual(calls.filter(x => x.method === 'editForumTopic').map(x => x.body.name),
+    ['🟢 Codex · default', '🟢 Codex · default', '⚪ Codex · default']);
+  for (const ws of wss.clients) ws.send(JSON.stringify({method: 'thread/status/changed',
+    params: {threadId: thread, status: {type: 'systemError'}}}));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await bridge.handle({...general, message_thread_id: 303, text: '/status'});
+  assert.match(sent.at(-1).text, /статус недостоверен/);
+  await bridge.handle({...general, message_thread_id: 303, forum_topic_edited: {name: 'My project'}});
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.equal(bridge.entries[thread].title, 'My project');
+  await bridge.close();
+  bridge = new ForumBridge(options);
+  await bridge.start();
+  assert.equal(bridge.entries[thread].title, 'My project');
+  assert.equal(rpc.filter(x => x.method === 'thread/start').length, 1);
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.equal(calls.filter(x => x.method === 'editForumTopic').at(-1).body.name, '⚪ My project');
+  for (const ws of wss.clients) ws.terminate();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.match(bridge.description(thread), /offline; статус устарел/);
+  await new Promise(resolve => setTimeout(resolve, 5200));
+  assert.match(bridge.description(thread), /open; ⚪/);
+});
+
+test('definite start refusal clears reservation, ambiguous start survives restart', {timeout: 5000}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-start-state-'));
+  const project = join(dir, 'project');
+  await mkdir(project);
+  const socket = join(dir, 'codex.sock');
+  const server = createServer();
+  const wss = new WebSocketServer({server});
+  let starts = 0, bridge;
+  t.after(async () => {
+    await bridge?.close();
+    for (const ws of wss.clients) ws.terminate();
+    wss.close(); server.close();
+    await rm(dir, {recursive: true, force: true});
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  wss.on('connection', ws => ws.on('message', raw => {
+    const {id, method} = JSON.parse(raw);
+    if (method === 'initialized') return;
+    if (method === 'initialize') return ws.send(JSON.stringify({id, result: {}}));
+    if (method === 'thread/list') return ws.send(JSON.stringify({id, result: {data: [], nextCursor: null}}));
+    if (method === 'thread/start') {
+      starts++;
+      if (starts === 1) ws.send(JSON.stringify({id, error: {message: 'start refused'}}));
+      else ws.close();
+    }
+  }));
+  const sent = [];
+  const api = async (method, body) => { sent.push({method, body}); return {message_id: 1}; };
+  const options = {api, owner: 7, group: -1001234567890, tokenId: '99', socketPath: socket, dir,
+    defaultProjectDir: project};
+  bridge = new ForumBridge(options);
+  await bridge.start();
+  const action = {operation: {project: null, thread: null}};
+  await assert.rejects(bridge.createSession(project, action), /start refused/);
+  assert.equal(bridge.creation, null);
+  assert.equal(action.operation.project, null);
+  await assert.rejects(bridge.createSession(project, action), /closed/);
+  assert.equal(bridge.creation.state, 'starting');
+  await bridge.close();
+  bridge = new ForumBridge(options);
+  await bridge.start();
+  assert.equal(bridge.creation.state, 'starting');
+  await bridge.newSession();
+  assert.match(sent.at(-1).body.text, /заблокировано/);
+  assert.equal(starts, 2);
+});
+
+test('activity changed during slow topic creation is applied after binding', {timeout: 5000}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-slow-topic-'));
+  const socket = join(dir, 'codex.sock');
+  const server = createServer();
+  const wss = new WebSocketServer({server});
+  const thread = '00000000-0000-4000-a000-000000000088';
+  let bridge, releaseTopic, topicStarted;
+  const started = new Promise(resolve => { topicStarted = resolve; });
+  const calls = [];
+  t.after(async () => {
+    await bridge?.close();
+    for (const ws of wss.clients) ws.terminate();
+    wss.close(); server.close();
+    await rm(dir, {recursive: true, force: true});
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  wss.on('connection', ws => ws.on('message', raw => {
+    const {id, method, params} = JSON.parse(raw);
+    if (method === 'initialized') return;
+    ws.send(JSON.stringify({id, result: method === 'thread/resume' ?
+      {thread: {id: params.threadId, name: 'Slow topic', status: {type: 'idle'}}} : {}}));
+  }));
+  const api = async (method, body) => {
+    calls.push({method, body});
+    if (method === 'createForumTopic') {
+      topicStarted();
+      return new Promise(resolve => { releaseTopic = () => resolve({message_thread_id: 404}); });
+    }
+    return true;
+  };
+  bridge = new ForumBridge({api, owner: 7, group: -1001234567890, tokenId: '99', socketPath: socket, dir});
+  const attachment = bridge.attach(thread);
+  await started;
+  for (const ws of wss.clients) ws.send(JSON.stringify({method: 'thread/status/changed',
+    params: {threadId: thread, status: {type: 'active', activeFlags: []}}}));
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(calls.filter(x => x.method === 'editForumTopic').length, 0);
+  releaseTopic();
+  await attachment;
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(calls.find(x => x.method === 'editForumTopic').body.name, '🟢 Slow topic');
+  assert.equal(bridge.entries[thread].indicator, '🟢');
+});
+
+test('uncertain topic edit converges after restart and already-applied edit confirms its marker', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-edit-uncertain-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const first = '00000000-0000-4000-a000-000000000041';
+  const second = '00000000-0000-4000-a000-000000000042';
+  const third = '00000000-0000-4000-a000-000000000044';
+  const actual = new Map([[401, '⚪ First'], [402, '⚪ Second'], [404, '⚪ Third']]);
+  const attempted = new Set(), edits = [];
+  const api = async (method, body) => {
+    assert.equal(method, 'editForumTopic');
+    edits.push([body.message_thread_id, body.name]);
+    if (!attempted.has(body.message_thread_id)) {
+      attempted.add(body.message_thread_id);
+      actual.set(body.message_thread_id, body.name);
+      throw new Error('response lost after Telegram applied the edit');
+    }
+    if (actual.get(body.message_thread_id) === body.name) {
+      const error = new Error(body.message_thread_id === 402 ?
+        'Telegram editForumTopic: 400 Bad Request: TOPIC_NOT_MODIFIED' :
+        'Telegram editForumTopic: 400 Bad Request: Topic name is not modified');
+      error.definitive = true;
+      throw error;
+    }
+    actual.set(body.message_thread_id, body.name);
+    return true;
+  };
+  const options = {api, owner: 7, group: -1001234567890, tokenId: '99', socketPath: '', dir};
+  let bridge = new ForumBridge(options);
+  bridge.entries = {
+    [first]: {state: 'open', topicId: 401, title: 'First', indicator: '⚪'},
+    [second]: {state: 'open', topicId: 402, title: 'Second', indicator: '⚪'},
+    [third]: {state: 'open', topicId: 404, title: 'Third', indicator: '⚪'},
+  };
+  await bridge.save();
+  for (const id of [first, second, third]) {
+    bridge.watchers.set(id, {abort: {abort() {}}});
+    bridge.indicatorDesired.set(id, {type: 'active', activeFlags: []});
+    await bridge.flushIndicator(id);
+  }
+  const saved = JSON.parse(await readFile(bridge.file, 'utf8'));
+  assert.equal(saved.entries[first].indicator, null);
+  assert.equal(saved.entries[second].indicator, null);
+  assert.equal(saved.entries[third].indicator, null);
+  bridge.stopWatch(first);
+  bridge.stopWatch(second);
+  bridge.stopWatch(third);
+  bridge = new ForumBridge(options);
+  await bridge.load();
+  for (const [id, status] of [[first, {type: 'idle'}], [second, {type: 'active', activeFlags: []}],
+    [third, {type: 'active', activeFlags: []}]]) {
+    bridge.watchers.set(id, {abort: {abort() {}}});
+    bridge.indicatorDesired.set(id, status);
+    await bridge.flushIndicator(id);
+  }
+  assert.deepEqual(edits, [[401, '🟢 First'], [402, '🟢 Second'], [404, '🟢 Third'],
+    [401, '⚪ First'], [402, '🟢 Second'], [404, '🟢 Third']]);
+  assert.deepEqual([...actual.values()], ['⚪ First', '🟢 Second', '🟢 Third']);
+  assert.deepEqual([bridge.entries[first].indicator, bridge.entries[second].indicator, bridge.entries[third].indicator],
+    ['⚪', '🟢', '🟢']);
+  assert.deepEqual([bridge.entries[first].title, bridge.entries[second].title, bridge.entries[third].title],
+    ['First', 'Second', 'Third']);
+  bridge.stopWatch(first);
+  bridge.stopWatch(second);
+  bridge.stopWatch(third);
+});
+
+test('manual topic rename during activity edit retains the new title', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-edit-rename-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const thread = '00000000-0000-4000-a000-000000000043';
+  const group = -1001234567890;
+  const edits = [];
+  let finishEdit;
+  const api = async (method, body) => {
+    assert.equal(method, 'editForumTopic');
+    edits.push(body.name);
+    if (edits.length === 1) return new Promise(resolve => { finishEdit = resolve; });
+    return true;
+  };
+  const bridge = new ForumBridge({api, owner: 7, group, tokenId: '99', socketPath: '', dir});
+  bridge.entries[thread] = {state: 'open', topicId: 403, title: 'Old title', indicator: '⚪'};
+  bridge.watchers.set(thread, {abort: {abort() {}}, status: {type: 'active', activeFlags: []}});
+  bridge.indicatorDesired.set(thread, {type: 'active', activeFlags: []});
+  const editing = bridge.flushIndicator(thread);
+  for (let i = 0; !finishEdit && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 1));
+  assert.ok(finishEdit);
+  await bridge.handle({chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: 7},
+    message_thread_id: 403, forum_topic_edited: {name: 'Manual title'}});
+  finishEdit(true);
+  await editing;
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.deepEqual(edits, ['🟢 Old title', '🟢 Manual title']);
+  assert.equal(bridge.entries[thread].title, 'Manual title');
+  assert.equal(bridge.entries[thread].indicator, '🟢');
+  bridge.stopWatch(thread);
 });

@@ -36,6 +36,11 @@ function telegram(token) {
       const data = await response.json();
       if (data.ok) return data.result;
       if (data.error_code === 429 && method !== 'setMessageReaction') {
+        if (noRetry && method === 'editForumTopic') {
+          const error = new Error(`Telegram ${method}: rate limited`);
+          error.retryAfter = data.parameters?.retry_after || 5;
+          throw error;
+        }
         await sleep(1000 * (data.parameters?.retry_after || 5));
         continue;
       }
@@ -272,10 +277,12 @@ export async function watch(socketPath, defaultThread, ready, deliver, selection
         requested = undefined;
         clearTimeout(timer);
         ready(active, msg.result.thread, steer);
+        if (msg.result.thread.status) await events.status?.(active, msg.result.thread.status);
         if (previous) send({ id: nextId++, method: 'thread/unsubscribe', params: { threadId: previous } });
         resumeDesired();
       } else if (active && msg.params?.threadId === active) {
         const { item, turn } = msg.params;
+        if (msg.method === 'thread/status/changed') await events.status?.(active, msg.params.status);
         if (msg.method === 'turn/completed') await events.turnEnded?.(active, turn?.id);
         if (msg.method === 'item/completed' && item?.type === 'agentMessage' && item.delivery === 'async' &&
             Array.isArray(item.questions) && item.questions.length &&
@@ -342,7 +349,7 @@ export function parseGroupId(raw) {
   return id;
 }
 
-export async function listSessions(socketPath, includedThreadIds) {
+export async function withCodex(socketPath, run) {
   const ws = new WebSocket(`ws+unix://${socketPath}:/`, { handshakeTimeout: 10000 });
   let nextId = 1;
   const pending = new Map();
@@ -353,7 +360,11 @@ export async function listSessions(socketPath, includedThreadIds) {
     const request = pending.get(message.id);
     if (!request) return;
     pending.delete(message.id);
-    if (message.error) request.reject(new Error(message.error.message || 'Codex RPC failed'));
+    if (message.error) {
+      const error = new Error(message.error.message || 'Codex RPC failed');
+      error.definitive = true;
+      request.reject(error);
+    }
     else request.resolve(message.result);
   });
   ws.on('close', () => {
@@ -365,6 +376,7 @@ export async function listSessions(socketPath, includedThreadIds) {
     pending.clear();
   });
   const rpc = (method, params) => new Promise((resolve, reject) => {
+    if (ws.readyState !== WebSocket.OPEN) { reject(new Error('Connection to Codex closed')); return; }
     const id = nextId++;
     pending.set(id, { resolve, reject });
     try { ws.send(JSON.stringify({ id, method, params })); }
@@ -375,6 +387,16 @@ export async function listSessions(socketPath, includedThreadIds) {
     await once(ws, 'open');
     await rpc('initialize', { clientInfo: { name: 'codex_telegram_bridge', version: '1' } });
     ws.send(JSON.stringify({ method: 'initialized' }));
+    return await run(rpc);
+  } finally {
+    clearTimeout(timeout);
+    for (const request of pending.values()) request.reject(new Error('Connection to Codex closed'));
+    ws.terminate();
+  }
+}
+
+export async function listSessions(socketPath, includedThreadIds) {
+  return withCodex(socketPath, async rpc => {
     const sessions = [];
     const cursors = new Set();
     let cursor;
@@ -393,11 +415,7 @@ export async function listSessions(socketPath, includedThreadIds) {
     } while (cursor);
     return [...new Map(sessions.map(thread => [thread.id, thread])).values()]
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  } finally {
-    clearTimeout(timeout);
-    for (const request of pending.values()) request.reject(new Error('Connection to Codex closed'));
-    ws.terminate();
-  }
+  });
 }
 
 export async function handleMessage(message, owner, thread, enqueue, reply, botUsername, questions, steer) {
@@ -496,7 +514,8 @@ async function main() {
     const { stdout } = await exec('codex', ['app-server', 'daemon', 'version'], { timeout: 10000 });
     const { socketPath } = JSON.parse(stdout);
     if (!socketPath) throw new Error('Run codex app-server daemon start');
-    const bridge = new ForumBridge({ api, owner, group: groupId, tokenId: token.split(':')[0], socketPath, botUsername });
+    const bridge = new ForumBridge({ api, owner, group: groupId, tokenId: token.split(':')[0], socketPath,
+      botUsername, defaultProjectDir: process.env.TELEGRAM_DEFAULT_PROJECT_DIR });
     await bridge.start();
     await inbox(api, token.split(':')[0], m => bridge.handle(m), undefined, true);
     return;

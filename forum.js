@@ -1,9 +1,9 @@
 import { createConnection, createServer } from 'node:net';
-import { lstat, chmod, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { lstat, stat, chmod, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
-import { basename, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { addressedText, listSessions, QuestionReplies, queueTelegramPrompt, sendText, watch } from './bot.js';
+import { addressedText, listSessions, QuestionReplies, queueTelegramPrompt, sendText, watch, withCodex } from './bot.js';
 
 const directory = fileURLToPath(new URL('.', import.meta.url));
 const controlPath = join(directory, '.forum-control.sock');
@@ -23,6 +23,8 @@ const sessionLabel = thread => {
   const project = typeof thread.cwd === 'string' ? basename(thread.cwd) : '';
   return `${[...name.replace(/\s+/g, ' ')].slice(0, 45).join('')}${project ? ` · ${[...project].slice(0, 25).join('')}` : ''}`;
 };
+const indicator = status => status?.type === 'active' ? '🟢' :
+  ['idle', 'notLoaded'].includes(status?.type) ? '⚪' : null;
 
 export function topicLink(group, id) {
   return `https://t.me/c/${-group - 1_000_000_000_000}/${id}`;
@@ -34,25 +36,33 @@ export function topicTitle(thread, id) {
 }
 
 export class ForumBridge {
-  constructor({ api, owner, group, tokenId, socketPath, botUsername, dir = directory }) {
+  constructor({ api, owner, group, tokenId, socketPath, botUsername, defaultProjectDir, dir = directory }) {
     this.api = api;
     this.owner = owner;
     this.group = group;
     this.tokenId = tokenId;
     this.socketPath = socketPath;
     this.botUsername = botUsername;
+    this.defaultProjectDir = defaultProjectDir;
     this.file = join(dir, `.forum-${tokenId}-${-group}.json`);
     this.questions = new QuestionReplies(api, join(dir, `.questions-${tokenId}.json`), tokenId);
     this.controlPath = join(dir, '.forum-control.sock');
     this.entries = {};
     this.watchers = new Map();
+    this.retryTimers = new Map();
+    this.indicatorTimers = new Map();
+    this.indicatorDesired = new Map();
+    this.indicatorBusy = new Set();
+    this.indicatorBackoff = new Map();
     this.lock = Promise.resolve();
     this.panels = new Map();
+    this.creation = null;
   }
 
   async save() {
     const tmp = `${this.file}.${process.pid}.tmp`;
-    await writeFile(tmp, JSON.stringify({ bot: this.tokenId, group: this.group, entries: this.entries }), { mode: 0o600 });
+    await writeFile(tmp, JSON.stringify({ bot: this.tokenId, group: this.group, entries: this.entries,
+      ...(this.creation ? { creation: this.creation } : {}) }), { mode: 0o600 });
     await rename(tmp, this.file);
   }
 
@@ -70,7 +80,13 @@ export class ForumBridge {
         throw new Error('The topic registry is corrupted');
       if (entry.topicId !== undefined) ids.add(entry.topicId);
     }
+    if (data.creation && (!['starting', 'binding'].includes(data.creation.state) ||
+        typeof data.creation.project !== 'string' || !isAbsolute(data.creation.project) ||
+        (data.creation.state === 'binding' && !uuid.test(data.creation.thread)) ||
+        (data.creation.named !== undefined && typeof data.creation.named !== 'boolean')))
+      throw new Error('The new-session reservation is corrupted');
     this.entries = data.entries;
+    this.creation = data.creation || null;
   }
 
   serial(fn) {
@@ -84,7 +100,7 @@ export class ForumBridge {
     const abort = new AbortController();
     let resolve, reject, connected = false;
     const ready = new Promise((yes, no) => { resolve = yes; reject = no; });
-    const watcher = { abort, ready, task: null, steer: null };
+    const watcher = { abort, ready, task: null, steer: null, status: null };
     watcher.task = watch(this.socketPath, thread, (_id, metadata, steer) => {
       connected = true;
       watcher.steer = steer;
@@ -98,9 +114,19 @@ export class ForumBridge {
         if (entry?.state === 'open') return this.questions.publish(id, turn, item, this.group, entry.topicId);
       },
       turnEnded: (id, turn) => this.questions.endTurn(id, turn),
+      status: async (id, status) => {
+        watcher.status = status;
+        this.scheduleIndicator(id, status);
+      },
     }).catch(err => {
       if (abort.signal.aborted) return;
-      if (this.watchers.get(thread) === watcher) this.watchers.delete(thread);
+      if (this.watchers.get(thread) === watcher) {
+        this.watchers.delete(thread);
+        clearTimeout(this.indicatorTimers.get(thread));
+        this.indicatorTimers.delete(thread);
+        this.indicatorDesired.delete(thread);
+        this.scheduleWatch(thread);
+      }
       if (!connected) reject(err);
       else console.error(`Subscription to Codex session ${thread} stopped: ${err.message}`);
     }).finally(() => { if (this.watchers.get(thread) === watcher) this.watchers.delete(thread); });
@@ -109,15 +135,93 @@ export class ForumBridge {
   }
 
   stopWatch(thread) {
+    clearTimeout(this.retryTimers.get(thread));
+    this.retryTimers.delete(thread);
+    clearTimeout(this.indicatorTimers.get(thread));
+    this.indicatorTimers.delete(thread);
+    this.indicatorDesired.delete(thread);
+    this.indicatorBackoff.delete(thread);
     const watcher = this.watchers.get(thread);
     if (watcher) { this.watchers.delete(thread); watcher.abort.abort(); }
+  }
+
+  scheduleWatch(thread) {
+    if (this.entries[thread]?.state !== 'open' || this.retryTimers.has(thread)) return;
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(thread);
+      this.ensureWatch(thread);
+    }, 5000);
+    timer.unref();
+    this.retryTimers.set(thread, timer);
+  }
+
+  scheduleIndicator(thread, status, delay = 250) {
+    this.indicatorDesired.set(thread, status);
+    if (this.indicatorTimers.has(thread) || this.indicatorBusy.has(thread)) return;
+    const timer = setTimeout(() => {
+      this.indicatorTimers.delete(thread);
+      this.flushIndicator(thread);
+    }, delay);
+    timer.unref();
+    this.indicatorTimers.set(thread, timer);
+  }
+
+  async flushIndicator(thread) {
+    if (!this.watchers.has(thread)) return;
+    const status = this.indicatorDesired.get(thread);
+    const marker = indicator(status);
+    const entry = this.entries[thread];
+    if (!marker || entry?.state !== 'open' || entry.indicator === marker) return;
+    this.indicatorBusy.add(thread);
+    try {
+      const prepared = await this.serial(async () => {
+        if (this.entries[thread] !== entry || entry.state !== 'open' || !this.watchers.has(thread) ||
+            indicator(this.indicatorDesired.get(thread)) !== marker) return false;
+        entry.indicator = null; // Telegram may apply the edit before its response is lost.
+        await this.save();
+        return true;
+      });
+      const title = entry.title || `Codex ${thread.slice(0, 8)}`;
+      if (prepared && this.watchers.has(thread) && indicator(this.indicatorDesired.get(thread)) === marker) {
+        try {
+          await this.api('editForumTopic', { chat_id: this.group, message_thread_id: entry.topicId,
+            name: `${marker} ${[...title].slice(0, 126).join('')}` }, { noRetry: true });
+        } catch (err) {
+          if (!err.definitive || !/(?:\bTOPIC_NOT_MODIFIED\b|topic name is not modified)/i.test(err.message)) throw err;
+        }
+      }
+      await this.serial(async () => {
+        if (prepared && this.entries[thread] === entry && this.watchers.has(thread) &&
+            indicator(this.indicatorDesired.get(thread)) === marker &&
+            (entry.title || `Codex ${thread.slice(0, 8)}`) === title) {
+          entry.indicator = marker;
+          await this.save();
+        }
+      });
+      this.indicatorBackoff.delete(thread);
+    } catch (err) {
+      console.error(`Could not update topic activity for ${thread}: ${err.message}`);
+      this.indicatorBusy.delete(thread);
+      if ((!err.definitive || err.retryAfter) && this.entries[thread]?.state === 'open') {
+        const delay = err.retryAfter ? Math.max(1000, err.retryAfter * 1000) :
+          Math.min(60000, (this.indicatorBackoff.get(thread) || 2500) * 2);
+        this.indicatorBackoff.set(thread, delay);
+        this.scheduleIndicator(thread, this.indicatorDesired.get(thread), delay);
+      }
+      return;
+    }
+    this.indicatorBusy.delete(thread);
+    if (this.watchers.has(thread) && (indicator(this.indicatorDesired.get(thread)) !== marker || entry.indicator !== marker))
+      this.scheduleIndicator(thread, this.indicatorDesired.get(thread));
   }
 
   description(thread) {
     const entry = this.entries[thread];
     if (!entry) throw new Error('This session has no linked topic. Run use-this-session from the session first.');
     if (entry.state === 'creating') throw new Error(`Topic creation for ${thread} is unconfirmed. Check Telegram. If the topic exists, run use-this-session recover <TOPIC_ID> --confirm from this session. Otherwise, stop the bot and remove the creating entry from ${this.file} before restarting.`);
-    return `${topicLink(this.group, entry.topicId)} (${entry.state === 'open' ? this.watchers.has(thread) ? 'open' : 'offline' : entry.state === 'closed' ? 'closed' : entry.state})`;
+    const watcher = this.watchers.get(thread);
+    const activity = watcher?.status ? indicator(watcher.status) ? sessionStatus({ status: watcher.status }) : 'статус недостоверен' : 'статус устарел';
+    return `${topicLink(this.group, entry.topicId)} (${entry.state === 'open' ? watcher ? `open; ${activity}` : 'offline; статус устарел' : entry.state === 'closed' ? 'closed' : entry.state})`;
   }
 
   async ensureWatch(thread) {
@@ -134,10 +238,11 @@ export class ForumBridge {
       try { metadata = await this.watchThread(thread); }
       catch (err) { this.stopWatch(thread); throw err; }
       const title = topicTitle(metadata, thread);
+      const marker = indicator(this.watchers.get(thread)?.status);
       this.entries[thread] = { state: 'creating', title };
       await this.save();
       let topic;
-      try { topic = await this.api('createForumTopic', { chat_id: this.group, name: title }, { noRetry: true }); }
+      try { topic = await this.api('createForumTopic', { chat_id: this.group, name: marker ? `${marker} ${[...title].slice(0, 126).join('')}` : title }, { noRetry: true }); }
       catch (err) {
         this.stopWatch(thread);
         if (err.definitive) { delete this.entries[thread]; await this.save(); }
@@ -147,8 +252,12 @@ export class ForumBridge {
         this.stopWatch(thread);
         throw new Error('Telegram did not return a topic ID. Check the group and use recover if the topic exists.');
       }
-      this.entries[thread] = { state: 'open', title, topicId: topic.message_thread_id };
+      this.entries[thread] = { state: 'open', title, topicId: topic.message_thread_id,
+        ...(marker ? { indicator: marker } : {}) };
       await this.save();
+      const watcher = this.watchers.get(thread);
+      if (watcher) this.scheduleIndicator(thread, watcher.status);
+      else this.scheduleWatch(thread);
       return this.description(thread);
     });
   }
@@ -162,6 +271,10 @@ export class ForumBridge {
         if (this.entries[thread]?.state !== 'creating') throw new Error('Recovery requires a topic in the creating state');
         if (Object.values(this.entries).some(e => e.topicId === id)) throw new Error('This topic is already linked to another session');
         this.entries[thread] = { ...this.entries[thread], state: 'open', topicId: id };
+        if (this.creation?.thread === thread) {
+          this.creation = null;
+          this.projectOperation = null;
+        }
         await this.save();
         await this.ensureWatch(thread);
         return this.description(thread);
@@ -202,10 +315,124 @@ export class ForumBridge {
     if (!Number.isSafeInteger(sent?.message_id)) throw new Error('Telegram did not return the panel message ID');
     this.panels.set(sent.message_id, offered);
     if (this.panels.size > 100) this.panels.delete(this.panels.keys().next().value);
+    return sent.message_id;
   }
 
   async newSession() {
-    await sendText(this.api, this.group, 'Создание сессий пока недоступно.');
+    if (this.creation) return this.creationNotice();
+    const operation = (this.projectOperation ||= { project: null, thread: null });
+    const picker = await (this.projectLoading ||= this.buildProjectPicker(operation)
+      .finally(() => { this.projectLoading = null; }));
+    if (this.creation) return this.creationNotice();
+    if (this.projectOperation !== operation) return this.newSession();
+    if (!picker) return sendText(this.api, this.group,
+      'Нет доступных папок проектов. Укажи TELEGRAM_DEFAULT_PROJECT_DIR в .env или открой проект в Codex.');
+    await this.sendPanel(picker.text, picker.rows, picker.offered);
+  }
+
+  async buildProjectPicker(operation) {
+    const sessions = await listSessions(this.socketPath);
+    const projects = [...new Set([this.defaultProjectDir, ...sessions.map(thread => thread.cwd)]
+      .filter(path => typeof path === 'string' && isAbsolute(path)))];
+    const available = [];
+    for (const path of projects) {
+      try { if ((await stat(path)).isDirectory()) available.push(path); }
+      catch (err) { if (err.code !== 'ENOENT') console.error(`Could not inspect project directory: ${err.message}`); }
+      if (available.length === 8) break;
+    }
+    if (!available.length) return null;
+    return {
+      text: 'Новая сессия. Выбери папку проекта:\n' + available.map((path, i) => `${i + 1}. ${path.length > 220 ? `…${path.slice(-219)}` : path}`).join('\n'),
+      rows: available.map((project, i) => [{ text: `${i + 1}. ${basename(project) || project}`.slice(0, 64), callback_data: `panel:${i}` }]),
+      offered: available.map(project => ({ type: 'project', project, operation })),
+    };
+  }
+
+  async creationNotice() {
+    const pending = this.creation;
+    if (!pending) return sendText(this.api, this.group, 'Незавершённой новой сессии нет. Открой /sessions снова.');
+    if (pending.state === 'starting') return sendText(this.api, this.group,
+      'Запуск сессии не подтверждён. Повторное создание заблокировано, чтобы не получить дубль. Проверь Codex и реестр перед восстановлением.');
+    await this.sendPanel(`Сессия ${pending.thread} закреплена за ${pending.project}. Повтори привязку этой же сессии. Если тема уже создана, открой её и отправь /recover ${pending.thread}.`,
+      [[{ text: 'Повторить привязку', callback_data: 'panel:0' }]], [{ type: 'retry', id: pending.thread }]);
+  }
+
+  async createSession(project, action) {
+    if (action.operation.thread && this.entries[action.operation.thread]?.state === 'open')
+      return this.sendCreatedLink(action.operation.thread);
+    const reservation = await this.serial(async () => {
+      if (action.operation.project) return false;
+      if (this.creation) return false;
+      const sessions = await listSessions(this.socketPath);
+      const fromAccount = sessions.some(thread => thread.cwd === project);
+      if (!fromAccount && project !== this.defaultProjectDir) throw new Error('Папка больше недоступна в текущем аккаунте.');
+      if (!isAbsolute(project) || !(await stat(project)).isDirectory()) throw new Error('Папка проекта недоступна.');
+      action.operation.project = project;
+      this.creation = { state: 'starting', project };
+      await this.save();
+      let dispatched = false;
+      try {
+        await withCodex(this.socketPath, async rpc => {
+          dispatched = true;
+          const started = await rpc('thread/start', { cwd: project, ephemeral: false });
+          if (!uuid.test(started?.thread?.id)) throw new Error('Codex не подтвердил UUID новой сессии.');
+          this.creation = { state: 'binding', project, thread: started.thread.id, named: false };
+          await this.save();
+          action.operation.thread = started.thread.id;
+          await rpc('thread/name/set', { threadId: started.thread.id, name: `Codex · ${basename(project)}` });
+          this.creation.named = true;
+          await this.save();
+        });
+      } catch (err) {
+        if (!dispatched || this.creation?.state === 'starting' && err.definitive) {
+          this.creation = null;
+          action.operation.project = null;
+          await this.save();
+        }
+        throw err;
+      }
+      return true;
+    });
+    if (!reservation) return action.operation.thread && this.entries[action.operation.thread]?.state === 'open' ?
+      this.sendCreatedLink(action.operation.thread) : this.creationNotice();
+    return this.finishCreation();
+  }
+
+  async finishCreation() {
+    if (this.finishing) return this.finishing;
+    this.finishing = this.completeCreation().finally(() => { this.finishing = null; });
+    return this.finishing;
+  }
+
+  async completeCreation() {
+    const pending = this.creation;
+    if (!pending || pending.state !== 'binding') return this.creationNotice();
+    try {
+      if (!pending.named) {
+        await withCodex(this.socketPath, rpc => rpc('thread/name/set', {
+          threadId: pending.thread, name: `Codex · ${basename(pending.project)}`,
+        }));
+        await this.serial(async () => {
+          if (this.creation?.thread === pending.thread) { this.creation.named = true; await this.save(); }
+        });
+      }
+      const result = await this.attach(pending.thread);
+      await this.serial(async () => {
+        if (this.creation?.thread === pending.thread) { this.creation = null; await this.save(); }
+      });
+      this.projectOperation = null;
+      await this.sendCreatedLink(pending.thread, result);
+    } catch (err) {
+      console.error(`Could not finish new Codex session ${pending.thread}: ${err.message}`);
+      await this.creationNotice();
+    }
+  }
+
+  async sendCreatedLink(thread, result = this.description(thread)) {
+    const entry = this.entries[thread];
+    if (entry?.state !== 'open') return this.creationNotice();
+    await this.api('sendMessage', { chat_id: this.group, text: `Сессия: ${result}`,
+      reply_markup: { inline_keyboard: [[{ text: 'Открыть тему', url: topicLink(this.group, entry.topicId) }]] } });
   }
 
   async offerReopen(id, entry) {
@@ -256,6 +483,12 @@ export class ForumBridge {
     try {
       if (action.type === 'list') return await this.panel(action.filter, action.page);
       if (action.type === 'new') return await this.newSession();
+      if (action.type === 'project') return await this.createSession(action.project, action);
+      if (action.type === 'retry') {
+        if (this.creation?.thread === action.id) return await this.finishCreation();
+        if (this.entries[action.id]?.state === 'open') return await this.sendCreatedLink(action.id);
+        return sendText(this.api, this.group, 'Кнопка устарела. Открой /sessions снова.');
+      }
       if (!(await listSessions(this.socketPath, [action.id])).some(thread => thread.id === action.id))
         return await sendText(this.api, this.group, 'Сессия больше недоступна в текущем аккаунте. Открой /sessions снова.');
       if (action.type === 'select') {
@@ -297,6 +530,13 @@ export class ForumBridge {
     };
     if (text === '/whereami') return reply(`TELEGRAM_GROUP_ID=${this.group}${message.chat.is_forum ? !general(message, this.entries) ? `, topic ${id}` : '' : '. Enable topics in the group.'}`);
     if (!message.chat.is_forum) return;
+    const recover = /^\/recover\s+([0-9a-f-]{36})$/i.exec(text || '');
+    if (recover && topicId(id) && !general(message, this.entries)) {
+      try {
+        const result = await this.action('recover', recover[1], id, true);
+        return reply(`Сессия привязана: ${result}`);
+      } catch (err) { return reply(err.message); }
+    }
     if (general(message, this.entries)) {
       if (!text?.trim() || text.startsWith('/') && !['/start', '/sessions'].includes(text)) return;
       try { await this.panel(); }
@@ -308,7 +548,7 @@ export class ForumBridge {
       return;
     }
     const thread = Object.keys(this.entries).find(key => this.entries[key].topicId === id);
-    if (thread && (message.forum_topic_closed || message.forum_topic_reopened)) {
+    if (thread && (message.forum_topic_closed || message.forum_topic_reopened || message.forum_topic_edited?.name)) {
       return this.serial(async () => {
         const entry = this.entries[thread];
         if (!entry) return;
@@ -321,6 +561,12 @@ export class ForumBridge {
           entry.state = 'open';
           await this.save();
           await this.ensureWatch(thread);
+        } else if (typeof message.forum_topic_edited?.name === 'string' && message.forum_topic_edited.name.trim()) {
+          const name = message.forum_topic_edited.name.trim();
+          entry.title = entry.indicator && name.startsWith(`${entry.indicator} `) ? name.slice(entry.indicator.length + 1) : name;
+          entry.indicator = entry.indicator && name.startsWith(`${entry.indicator} `) ? entry.indicator : null;
+          await this.save();
+          if (this.watchers.get(thread)?.status) this.scheduleIndicator(thread, this.watchers.get(thread).status);
         }
       });
     }
@@ -389,6 +635,10 @@ export class ForumBridge {
   }
 
   async close() {
+    for (const timer of this.retryTimers.values()) clearTimeout(timer);
+    this.retryTimers.clear();
+    for (const timer of this.indicatorTimers.values()) clearTimeout(timer);
+    this.indicatorTimers.clear();
     for (const thread of this.watchers.keys()) this.stopWatch(thread);
     if (this.server) {
       this.server.close();
