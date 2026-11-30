@@ -11,6 +11,7 @@ import { WebSocketServer } from 'ws';
 import { handleMessage, inbox, listSessions, parseGroupId, QuestionReplies, queuePrompt, sendText, watch } from './bot.js';
 import { ForumBridge, controlRequest, topicLink, topicTitle } from './forum.js';
 
+const lightning = '5312016608254762256';
 const execAsync = promisify(execFile);
 
 test('only the owner in their private chat can submit a prompt', async () => {
@@ -386,7 +387,8 @@ test('forum control keeps two sessions isolated through concurrent attach, resta
         ws.send(JSON.stringify({id, error: {message: 'session unavailable'}}));
         return;
       }
-      result = {thread: {id: params.threadId, name: `Session ${params.threadId.slice(-1)}`}};
+      result = {thread: {id: params.threadId, name: `Session ${params.threadId.slice(-1)}`,
+        status: {type: params.threadId === first ? 'active' : 'idle'}}};
     }
     if (method === 'thread/read') result = {thread: {status: {type: 'idle'}}};
     if (method === 'thread/queue/add') {
@@ -403,6 +405,7 @@ test('forum control keeps two sessions isolated through concurrent attach, resta
       if (body.message_id === 502) throw new Error('reaction unavailable');
     }
     if (method === 'createForumTopic') {
+      assert.equal(body.icon_custom_emoji_id, body.name === 'Session 1' ? lightning : undefined);
       await new Promise(resolve => setTimeout(resolve, 30));
       return {message_thread_id: body.name === 'Session 1' ? 101 : 102};
     }
@@ -759,7 +762,7 @@ test('new forum session survives repeated buttons, queues its first prompt, and 
   assert.equal(rpc.find(x => x.method === 'thread/start').params.cwd, project);
   assert.equal(rpc.filter(x => x.method === 'thread/name/set').length, 1);
   assert.equal(calls.filter(x => x.method === 'createForumTopic').length, 1);
-  assert.equal(calls.find(x => x.method === 'createForumTopic').body.name, '⚪ Codex · default');
+  assert.deepEqual(calls.find(x => x.method === 'createForumTopic').body, {chat_id: group, name: 'Codex · default'});
   assert.equal(bridge.creation.thread, thread);
   const retryPanel = sent.at(-1);
   assert.match(retryPanel.text, /Повтори привязку/);
@@ -783,15 +786,15 @@ test('new forum session survives repeated buttons, queues its first prompt, and 
   for (const ws of wss.clients) ws.send(JSON.stringify({method: 'thread/status/changed',
     params: {threadId: thread, status: {type: 'active', activeFlags: ['waitingOnApproval']}}}));
   await new Promise(resolve => setTimeout(resolve, 350));
-  assert.deepEqual(calls.filter(x => x.method === 'editForumTopic').map(x => x.body.name), ['🟢 Codex · default']);
+  assert.deepEqual(calls.filter(x => x.method === 'editForumTopic').map(x => x.body.icon_custom_emoji_id), [lightning]);
   await new Promise(resolve => setTimeout(resolve, 1100));
-  assert.deepEqual(calls.filter(x => x.method === 'editForumTopic').map(x => x.body.name),
-    ['🟢 Codex · default', '🟢 Codex · default']);
+  assert.deepEqual(calls.filter(x => x.method === 'editForumTopic').map(x => x.body.icon_custom_emoji_id),
+    [lightning, lightning]);
   for (const ws of wss.clients) ws.send(JSON.stringify({method: 'thread/status/changed',
     params: {threadId: thread, status: {type: 'idle'}}}));
   await new Promise(resolve => setTimeout(resolve, 350));
-  assert.deepEqual(calls.filter(x => x.method === 'editForumTopic').map(x => x.body.name),
-    ['🟢 Codex · default', '🟢 Codex · default', '⚪ Codex · default']);
+  assert.deepEqual(calls.filter(x => x.method === 'editForumTopic').map(x => x.body.icon_custom_emoji_id),
+    [lightning, lightning, '']);
   for (const ws of wss.clients) ws.send(JSON.stringify({method: 'thread/status/changed',
     params: {threadId: thread, status: {type: 'systemError'}}}));
   await new Promise(resolve => setTimeout(resolve, 20));
@@ -806,7 +809,7 @@ test('new forum session survives repeated buttons, queues its first prompt, and 
   assert.equal(bridge.entries[thread].title, 'My project');
   assert.equal(rpc.filter(x => x.method === 'thread/start').length, 1);
   await new Promise(resolve => setTimeout(resolve, 350));
-  assert.equal(calls.filter(x => x.method === 'editForumTopic').at(-1).body.name, '⚪ My project');
+  assert.ok(calls.filter(x => x.method === 'editForumTopic').every(x => !Object.hasOwn(x.body, 'name')));
   for (const ws of wss.clients) ws.terminate();
   await new Promise(resolve => setTimeout(resolve, 30));
   assert.match(bridge.description(thread), /offline; статус устарел/);
@@ -903,8 +906,10 @@ test('activity changed during slow topic creation is applied after binding', {ti
   releaseTopic();
   await attachment;
   await new Promise(resolve => setTimeout(resolve, 300));
-  assert.equal(calls.find(x => x.method === 'editForumTopic').body.name, '🟢 Slow topic');
-  assert.equal(bridge.entries[thread].indicator, '🟢');
+  assert.deepEqual(calls.find(x => x.method === 'editForumTopic').body, {
+    chat_id: -1001234567890, message_thread_id: 404, icon_custom_emoji_id: lightning,
+  });
+  assert.equal(bridge.entries[thread].iconId, lightning);
 });
 
 test('uncertain topic edit converges after restart and already-applied edit confirms its marker', async t => {
@@ -913,24 +918,24 @@ test('uncertain topic edit converges after restart and already-applied edit conf
   const first = '00000000-0000-4000-a000-000000000041';
   const second = '00000000-0000-4000-a000-000000000042';
   const third = '00000000-0000-4000-a000-000000000044';
-  const actual = new Map([[401, '⚪ First'], [402, '⚪ Second'], [404, '⚪ Third']]);
+  const actual = new Map();
   const attempted = new Set(), edits = [];
   const api = async (method, body) => {
     assert.equal(method, 'editForumTopic');
-    edits.push([body.message_thread_id, body.name]);
+    edits.push([body.message_thread_id, body.name, body.icon_custom_emoji_id]);
     if (!attempted.has(body.message_thread_id)) {
       attempted.add(body.message_thread_id);
-      actual.set(body.message_thread_id, body.name);
+      actual.set(body.message_thread_id, body.icon_custom_emoji_id);
       throw new Error('response lost after Telegram applied the edit');
     }
-    if (actual.get(body.message_thread_id) === body.name) {
+    if (actual.get(body.message_thread_id) === body.icon_custom_emoji_id) {
       const error = new Error(body.message_thread_id === 402 ?
         'Telegram editForumTopic: 400 Bad Request: TOPIC_NOT_MODIFIED' :
         'Telegram editForumTopic: 400 Bad Request: Topic name is not modified');
       error.definitive = true;
       throw error;
     }
-    actual.set(body.message_thread_id, body.name);
+    actual.set(body.message_thread_id, body.icon_custom_emoji_id);
     return true;
   };
   const options = {api, owner: 7, group: -1001234567890, tokenId: '99', socketPath: '', dir};
@@ -947,9 +952,12 @@ test('uncertain topic edit converges after restart and already-applied edit conf
     await bridge.flushIndicator(id);
   }
   const saved = JSON.parse(await readFile(bridge.file, 'utf8'));
-  assert.equal(saved.entries[first].indicator, null);
-  assert.equal(saved.entries[second].indicator, null);
-  assert.equal(saved.entries[third].indicator, null);
+  assert.equal(saved.entries[first].iconId, null);
+  assert.equal(saved.entries[first].indicator, '⚪');
+  assert.equal(saved.entries[second].iconId, null);
+  assert.equal(saved.entries[second].indicator, '⚪');
+  assert.equal(saved.entries[third].iconId, null);
+  assert.equal(saved.entries[third].indicator, '⚪');
   bridge.stopWatch(first);
   bridge.stopWatch(second);
   bridge.stopWatch(third);
@@ -961,11 +969,12 @@ test('uncertain topic edit converges after restart and already-applied edit conf
     bridge.indicatorDesired.set(id, status);
     await bridge.flushIndicator(id);
   }
-  assert.deepEqual(edits, [[401, '🟢 First'], [402, '🟢 Second'], [404, '🟢 Third'],
-    [401, '⚪ First'], [402, '🟢 Second'], [404, '🟢 Third']]);
-  assert.deepEqual([...actual.values()], ['⚪ First', '🟢 Second', '🟢 Third']);
-  assert.deepEqual([bridge.entries[first].indicator, bridge.entries[second].indicator, bridge.entries[third].indicator],
-    ['⚪', '🟢', '🟢']);
+  assert.deepEqual(edits, [[401, 'First', lightning], [402, 'Second', lightning], [404, 'Third', lightning],
+    [401, 'First', ''], [402, 'Second', lightning], [404, 'Third', lightning]]);
+  assert.deepEqual([...actual.values()], ['', lightning, lightning]);
+  for (const entry of Object.values(bridge.entries)) assert.ok(!Object.hasOwn(entry, 'indicator'));
+  assert.deepEqual([bridge.entries[first].iconId, bridge.entries[second].iconId, bridge.entries[third].iconId],
+    ['', lightning, lightning]);
   assert.deepEqual([bridge.entries[first].title, bridge.entries[second].title, bridge.entries[third].title],
     ['First', 'Second', 'Third']);
   bridge.stopWatch(first);
@@ -973,7 +982,7 @@ test('uncertain topic edit converges after restart and already-applied edit conf
   bridge.stopWatch(third);
 });
 
-test('only the bot’s own rename notice in a linked forum topic is deleted', async () => {
+test('only the bot’s own topic edit notice in a linked forum topic is deleted', async () => {
   const group = -1001234567890;
   const calls = [];
   const bridge = new ForumBridge({api: async (method, body) => calls.push([method, body]), owner: 7, group, tokenId: '99'});
@@ -985,9 +994,10 @@ test('only the bot’s own rename notice in a linked forum topic is deleted', as
   await bridge.handle({...notice, from: {id: 222, is_bot: false}});
   await bridge.handle({...notice, chat: {...notice.chat, id: group - 1}});
   await bridge.handle({...notice, message_thread_id: 404});
-  await bridge.handle({...notice, forum_topic_edited: {icon_custom_emoji_id: '123'}});
+  await bridge.handle({...notice, message_id: 446, forum_topic_edited: {icon_custom_emoji_id: lightning}});
+  await bridge.handle({...notice, message_id: 447, forum_topic_edited: {icon_custom_emoji_id: ''}});
   await bridge.handle({...notice, forum_topic_edited: undefined, text: 'renamed the topic to'});
-  assert.deepEqual(calls, [['deleteMessage', {chat_id: group, message_id: 445}]]);
+  assert.deepEqual(calls, [445, 446, 447].map(message_id => ['deleteMessage', {chat_id: group, message_id}]));
 });
 
 test('manual topic rename during activity edit retains the new title', async t => {
@@ -1015,8 +1025,8 @@ test('manual topic rename during activity edit retains the new title', async t =
   finishEdit(true);
   await editing;
   await new Promise(resolve => setTimeout(resolve, 300));
-  assert.deepEqual(edits, ['🟢 Old title', '🟢 Manual title']);
+  assert.deepEqual(edits, ['Old title', 'Manual title']);
   assert.equal(bridge.entries[thread].title, 'Manual title');
-  assert.equal(bridge.entries[thread].indicator, '🟢');
+  assert.equal(bridge.entries[thread].iconId, lightning);
   bridge.stopWatch(thread);
 });

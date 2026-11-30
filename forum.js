@@ -23,8 +23,10 @@ const sessionLabel = thread => {
   const project = typeof thread.cwd === 'string' ? basename(thread.cwd) : '';
   return `${[...name.replace(/\s+/g, ' ')].slice(0, 45).join('')}${project ? ` · ${[...project].slice(0, 25).join('')}` : ''}`;
 };
-const indicator = status => status?.type === 'active' ? '🟢' :
-  ['idle', 'notLoaded'].includes(status?.type) ? '⚪' : null;
+// Telegram's Topics sticker set, ⚡️.
+const lightningIconId = '5312016608254762256';
+const activityIcon = status => status?.type === 'active' ? lightningIconId :
+  ['idle', 'notLoaded'].includes(status?.type) ? '' : null;
 
 export function topicLink(group, id) {
   return `https://t.me/c/${-group - 1_000_000_000_000}/${id}`;
@@ -169,35 +171,34 @@ export class ForumBridge {
   async flushIndicator(thread) {
     if (!this.watchers.has(thread)) return;
     const status = this.indicatorDesired.get(thread);
-    const marker = indicator(status);
+    const iconId = activityIcon(status);
     const entry = this.entries[thread];
-    if (!marker || entry?.state !== 'open' || entry.indicator === marker) return;
+    if (iconId === null || entry?.state !== 'open' || (entry.iconId === iconId && !Object.hasOwn(entry, 'indicator'))) return;
     this.indicatorBusy.add(thread);
     try {
-      const prepared = await this.serial(async () => {
-        if (this.entries[thread] !== entry || entry.state !== 'open' || !this.watchers.has(thread) ||
-            indicator(this.indicatorDesired.get(thread)) !== marker) return false;
-        entry.indicator = null; // Telegram may apply the edit before its response is lost.
-        await this.save();
-        return true;
-      });
-      const title = entry.title || `Codex ${thread.slice(0, 8)}`;
-      if (prepared && this.watchers.has(thread) && indicator(this.indicatorDesired.get(thread)) === marker) {
-        try {
-          await this.api('editForumTopic', { chat_id: this.group, message_thread_id: entry.topicId,
-            name: `${marker} ${[...title].slice(0, 126).join('')}` }, { noRetry: true });
-        } catch (err) {
-          if (!err.definitive || !/(?:\bTOPIC_NOT_MODIFIED\b|topic name is not modified)/i.test(err.message)) throw err;
-        }
-      }
+      // Old registries stored the unprefixed title and the marker separately.
+      const legacyTitle = Object.hasOwn(entry, 'indicator') ? entry.title : undefined;
       await this.serial(async () => {
-        if (prepared && this.entries[thread] === entry && this.watchers.has(thread) &&
-            indicator(this.indicatorDesired.get(thread)) === marker &&
-            (entry.title || `Codex ${thread.slice(0, 8)}`) === title) {
-          entry.indicator = marker;
+        if (this.entries[thread] === entry) {
+          entry.iconId = null; // Telegram may apply the edit before its response is lost.
           await this.save();
         }
       });
+      if (this.entries[thread] === entry && entry.state === 'open' && this.watchers.has(thread) &&
+          activityIcon(this.indicatorDesired.get(thread)) === iconId) {
+        try {
+          await this.api('editForumTopic', { chat_id: this.group, message_thread_id: entry.topicId,
+            icon_custom_emoji_id: iconId, ...(legacyTitle ? { name: legacyTitle } : {}) }, { noRetry: true });
+        } catch (err) {
+          if (!err.definitive || !/(?:\bTOPIC_NOT_MODIFIED\b|topic (?:name|icon) is not modified)/i.test(err.message)) throw err;
+        }
+        await this.serial(async () => {
+          if (this.entries[thread] !== entry || (legacyTitle && entry.title !== legacyTitle)) return;
+          if (entry.iconId === null) entry.iconId = iconId;
+          delete entry.indicator;
+          await this.save();
+        });
+      }
       this.indicatorBackoff.delete(thread);
     } catch (err) {
       console.error(`Could not update topic activity for ${thread}: ${err.message}`);
@@ -211,7 +212,8 @@ export class ForumBridge {
       return;
     }
     this.indicatorBusy.delete(thread);
-    if (this.watchers.has(thread) && (indicator(this.indicatorDesired.get(thread)) !== marker || entry.indicator !== marker))
+    if (this.watchers.has(thread) && (activityIcon(this.indicatorDesired.get(thread)) !== iconId ||
+        entry.iconId !== iconId || Object.hasOwn(entry, 'indicator')))
       this.scheduleIndicator(thread, this.indicatorDesired.get(thread));
   }
 
@@ -220,7 +222,7 @@ export class ForumBridge {
     if (!entry) throw new Error('This session has no linked topic. Run use-this-session from the session first.');
     if (entry.state === 'creating') throw new Error(`Topic creation for ${thread} is unconfirmed. Check Telegram. If the topic exists, run use-this-session recover <TOPIC_ID> --confirm from this session. Otherwise, stop the bot and remove the creating entry from ${this.file} before restarting.`);
     const watcher = this.watchers.get(thread);
-    const activity = watcher?.status ? indicator(watcher.status) ? sessionStatus({ status: watcher.status }) : 'статус недостоверен' : 'статус устарел';
+    const activity = watcher?.status ? activityIcon(watcher.status) !== null ? sessionStatus({ status: watcher.status }) : 'статус недостоверен' : 'статус устарел';
     return `${topicLink(this.group, entry.topicId)} (${entry.state === 'open' ? watcher ? `open; ${activity}` : 'offline; статус устарел' : entry.state === 'closed' ? 'closed' : entry.state})`;
   }
 
@@ -238,11 +240,12 @@ export class ForumBridge {
       try { metadata = await this.watchThread(thread); }
       catch (err) { this.stopWatch(thread); throw err; }
       const title = topicTitle(metadata, thread);
-      const marker = indicator(this.watchers.get(thread)?.status);
+      const iconId = activityIcon(this.watchers.get(thread)?.status);
       this.entries[thread] = { state: 'creating', title };
       await this.save();
       let topic;
-      try { topic = await this.api('createForumTopic', { chat_id: this.group, name: marker ? `${marker} ${[...title].slice(0, 126).join('')}` : title }, { noRetry: true }); }
+      try { topic = await this.api('createForumTopic', { chat_id: this.group, name: title,
+        ...(iconId ? { icon_custom_emoji_id: iconId } : {}) }, { noRetry: true }); }
       catch (err) {
         this.stopWatch(thread);
         if (err.definitive) { delete this.entries[thread]; await this.save(); }
@@ -253,7 +256,7 @@ export class ForumBridge {
         throw new Error('Telegram did not return a topic ID. Check the group and use recover if the topic exists.');
       }
       this.entries[thread] = { state: 'open', title, topicId: topic.message_thread_id,
-        ...(marker ? { indicator: marker } : {}) };
+        iconId: iconId ?? '' };
       await this.save();
       const watcher = this.watchers.get(thread);
       if (watcher) this.scheduleIndicator(thread, watcher.status);
@@ -520,13 +523,17 @@ export class ForumBridge {
   async handle(message) {
     if (message?.data !== undefined && message?.message) return this.handleCallback(message);
     if (message?.chat?.id !== this.group || message.chat.type !== 'supergroup') return;
+    const iconId = message.forum_topic_edited?.icon_custom_emoji_id;
+    if (typeof iconId === 'string' && message.chat.is_forum && topicId(message.message_thread_id) &&
+        Object.values(this.entries).some(entry => entry.topicId === message.message_thread_id))
+      console.info(`Topic ${message.message_thread_id} icon_custom_emoji_id=${iconId || '(default)'}`);
     if (message.from?.is_bot && message.from.id === Number(this.tokenId) && message.chat.is_forum &&
-        message.forum_topic_edited?.name && topicId(message.message_thread_id) &&
+        (message.forum_topic_edited?.name || typeof iconId === 'string') && topicId(message.message_thread_id) &&
         Object.values(this.entries).some(entry => entry.topicId === message.message_thread_id)) {
       try {
         await this.api('deleteMessage', { chat_id: this.group, message_id: message.message_id }, { noRetry: true });
       } catch (err) {
-        console.error(`Could not delete topic rename notice ${message.message_id}: ${err.message}`);
+        console.error(`Could not delete topic edit notice ${message.message_id}: ${err.message}`);
       }
       return;
     }
@@ -558,7 +565,7 @@ export class ForumBridge {
       return;
     }
     const thread = Object.keys(this.entries).find(key => this.entries[key].topicId === id);
-    if (thread && (message.forum_topic_closed || message.forum_topic_reopened || message.forum_topic_edited?.name)) {
+    if (thread && (message.forum_topic_closed || message.forum_topic_reopened || message.forum_topic_edited?.name || typeof iconId === 'string')) {
       return this.serial(async () => {
         const entry = this.entries[thread];
         if (!entry) return;
@@ -571,10 +578,13 @@ export class ForumBridge {
           entry.state = 'open';
           await this.save();
           await this.ensureWatch(thread);
-        } else if (typeof message.forum_topic_edited?.name === 'string' && message.forum_topic_edited.name.trim()) {
-          const name = message.forum_topic_edited.name.trim();
-          entry.title = entry.indicator && name.startsWith(`${entry.indicator} `) ? name.slice(entry.indicator.length + 1) : name;
-          entry.indicator = entry.indicator && name.startsWith(`${entry.indicator} `) ? entry.indicator : null;
+        } else if (message.forum_topic_edited) {
+          const name = message.forum_topic_edited.name?.trim();
+          if (name) {
+            const prefix = entry.indicator && `${entry.indicator} `;
+            entry.title = prefix && name.startsWith(prefix) ? name.slice(prefix.length) : name;
+          }
+          if (typeof iconId === 'string') entry.iconId = iconId;
           await this.save();
           if (this.watchers.get(thread)?.status) this.scheduleIndicator(thread, this.watchers.get(thread).status);
         }
