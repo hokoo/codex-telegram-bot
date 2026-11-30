@@ -1,6 +1,7 @@
 .env
 node_modules/
 .offset-*
+.telegram-images-*/
 .bot.lock
 
 .bridge-thread

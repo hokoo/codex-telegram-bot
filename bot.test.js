@@ -2,18 +2,23 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { copyFile, mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
+import { pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { handleMessage, inbox, listSessions, parseGroupId, QuestionReplies, queuePrompt, sendText, watch } from './bot.js';
+import { handleMessage, imageInbox, inbox, listSessions, parseGroupId, privateOwner, QuestionReplies, queuePrompt, sendText, telegram, watch } from './bot.js';
+import { collectUpdate, incomingImages } from './incoming.js';
+import { GeneratedImages, imageForwarder } from './images.js';
 import { ForumBridge, controlRequest, topicLink, topicTitle } from './forum.js';
 import { ui } from './messages.js';
 
 const lightning = '5312016608254762256';
 const execAsync = promisify(execFile);
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWO8AAAAASUVORK5CYII=';
+const orangePng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC';
 
 test('the configured installation language selects the panel and private chat copy', async () => {
   const probe = `
@@ -67,7 +72,7 @@ test('only the owner in their private chat can submit a prompt', async () => {
   assert.equal(replies.length, 1);
 });
 
-test('subscription forwards commentary and final text of the selected thread', {timeout: 5000}, async t => {
+test('subscription forwards visible replies and completed images of the selected thread', {timeout: 5000}, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'tg-codex-test-'));
   const socket = join(dir, 'daemon.sock');
   const server = createServer();
@@ -96,13 +101,197 @@ test('subscription forwards commentary and final text of the selected thread', {
         [threadId, 'agentMessage', 'Checking', 'commentary'],
         [threadId, 'agentMessage', 'Done', 'final_answer'],
       ]) send({method: 'item/completed', params: {threadId: thread, item: {type, text, phase}}});
+      const image = {type: 'imageGeneration', id: 'pic', status: 'completed', result: png};
+      for (const [method, thread, item] of [
+        ['item/completed', 'other', image], ['item/started', threadId, image],
+        ['item/completed', threadId, {...image, status: 'failed'}],
+        ['item/completed', threadId, {...image, moderation: {display: {mode: 'hide'}}}],
+        ['item/completed', threadId, image],
+      ]) send({method, params: {threadId: thread, turnId: 'turn', item}});
+      send({method: 'turn/completed', params: {threadId, turn: {id: 'turn', status: 'completed'}}});
+      for (const turnId of ['gallery', 'captioned-gallery']) {
+        for (const result of [orangePng, png]) send({method: 'item/completed', params: {threadId, turnId,
+          item: {...image, id: result.slice(-16), result}}});
+        if (turnId === 'captioned-gallery') send({method: 'item/completed', params: {threadId, turnId,
+          item: {type: 'agentMessage', phase: 'final_answer', text: 'Два варианта'}}});
+        send({method: 'turn/completed', params: {threadId, turn: {id: turnId, status: 'completed'}}});
+      }
+      for (const result of many) send({method: 'item/completed', params: {threadId, turnId: 'many',
+        item: {...image, result}}});
+      send({method: 'item/completed', params: {threadId, turnId: 'many',
+        item: {type: 'agentMessage', phase: 'final_answer', text: 'Все варианты'}}});
       ws.close();
     });
   });
   const received = [];
-  await assert.rejects(watch(socket, threadId, () => received.push('ready'), t => received.push(t)), {message: ui.connectionClosed});
+  const many = Array.from({length: 12}, (_, i) =>
+    Buffer.concat([Buffer.from(png, 'base64'), Buffer.from([i])]).toString('base64'));
+  // Parse the request as Telegram would, including the multipart boundary selected by fetch.
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const form = await new Request(url, init).formData();
+    assert.equal(form.get('chat_id'), '7');
+    assert.equal(form.has('message_thread_id'), false);
+    if (new URL(url).pathname.endsWith('/sendMediaGroup')) {
+      const media = JSON.parse(form.get('media'));
+      const files = await Promise.all(media.map(async item =>
+        Buffer.from(await form.get(item.media.slice('attach://'.length)).arrayBuffer()).toString('base64')));
+      received.push({files, caption: media[0].caption});
+    } else {
+      assert.equal(new URL(url).pathname, '/bottest/sendPhoto');
+      const photo = form.get('photo');
+      assert.equal(photo.type, 'image/png');
+      received.push(Buffer.from(await photo.arrayBuffer()).toString('base64'));
+    }
+    return Response.json({ok: true, result: {message_id: 1}});
+  });
+  const images = imageForwarder(telegram('test'), () => ({chat_id: 7}), true);
+  await assert.rejects(watch(socket, threadId, () => received.push('ready'), t => received.push(t),
+    undefined, undefined, {images}), {message: ui.connectionClosed});
   assert.deepEqual(requests, ['initialize', 'initialized', 'thread/resume']);
-  assert.deepEqual(received, ['ready', 'Checking', 'Done']);
+  assert.deepEqual(received, ['ready', 'Checking', 'Done', png, {files: [orangePng, png], caption: undefined},
+    {files: [orangePng, png], caption: 'Два варианта'},
+    {files: many.slice(0, 10), caption: 'Все варианты'}, {files: many.slice(10), caption: undefined}]);
+});
+
+test('large inline images survive until the caption arrives and are cleaned up', async t => {
+  const generated = new GeneratedImages();
+  t.after(() => generated.clear());
+  const data = Buffer.alloc(8 * 1024 * 1024);
+  Buffer.from(png, 'base64').copy(data);
+  await generated.add({result: data.toString('base64')});
+  const [{result, savedPath}] = generated.items;
+  assert.equal(result, undefined);
+  assert.deepEqual(await readFile(savedPath), data);
+  await generated.clear();
+  await assert.rejects(readFile(savedPath), {code: 'ENOENT'});
+});
+
+test('image forwarding respects the project folder, turn, size and chat settings', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-images-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const cwd = join(dir, 'project');
+  await mkdir(cwd);
+  const savedPath = join(cwd, 'screen shot.png');
+  await writeFile(savedPath, Buffer.from(png, 'base64'));
+  const outside = join(dir, 'outside.png');
+  await copyFile(savedPath, outside);
+  await symlink(outside, join(cwd, 'linked.png'));
+  await writeFile(join(cwd, 'bad.png'), 'not an image');
+  const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64');
+  await writeFile(join(cwd, 'one.gif'), gif);
+  const sent = [];
+  let target = {chat_id: -123, message_thread_id: 42};
+  const api = async (method, body) => sent.push([method, body]);
+  assert.equal(imageForwarder(api, () => target, false), undefined);
+  const forward = imageForwarder(api, () => target, true);
+  const deliver = text => sendText(api, target.chat_id, text, target.message_thread_id);
+  const reply = (text, turn = 'turn', generated = []) => forward(text, generated, 'thread', turn, cwd, deliver);
+  const image = {type: 'imageGeneration', savedPath};
+  await reply('', 'turn', [image]);
+  await reply('![screenshot](<screen shot.png>)');
+  const example = '[link](one.gif)\n```md\n![sample](one.gif)\n```';
+  await reply(example);
+  await reply('![one](one.gif)');
+  const missing = '![one](../outside.png)\n![two](linked.png)\n![three](bad.png)';
+  await reply(missing);
+  await reply('![new turn](<screen shot.png>)', 'next');
+  target = null;
+  await reply('', 'closed', [image]);
+  assert.deepEqual(sent.map(([method]) => method), [
+    'sendPhoto', 'sendMessage', 'sendDocument', 'sendMessage', 'sendPhoto',
+  ]);
+  assert.equal(sent[0][1].get('message_thread_id'), '42');
+  assert.equal(sent[0][1].get('chat_id'), '-123');
+  assert.equal(sent[1][1].text, example);
+  assert.deepEqual(Buffer.from(await sent[2][1].get('document').arrayBuffer()), gif);
+  assert.deepEqual(sent[3][1], {chat_id: -123, message_thread_id: 42, text: ui.imageUnavailable + '\n' + missing});
+
+  target = {chat_id: 7};
+  await truncate(savedPath, 10 * 1024 * 1024 + 1);
+  await reply('', 'large', [image]);
+  assert.equal(sent.at(-1)[0], 'sendDocument');
+  assert.equal(sent.at(-1)[1].get('document').size, 10 * 1024 * 1024 + 1);
+  await truncate(savedPath, 50 * 1024 * 1024 + 1);
+  await reply('', 'too-large', [image]);
+  assert.deepEqual(sent.at(-1), ['sendMessage', {chat_id: 7, text: ui.imageUnavailable}]);
+});
+
+test('photo dimensions fall back to a file and an uncertain upload is not repeated', async () => {
+  const calls = [];
+  let definitive = true;
+  const api = async (method, body) => {
+    calls.push(method);
+    if (method === 'sendPhoto')
+      throw Object.assign(new Error(definitive ? 'PHOTO_INVALID_DIMENSIONS' : 'no response'), {definitive});
+    if (method === 'sendDocument') {
+      assert.equal(body.has('photo'), false);
+      assert.equal(body.get('message_thread_id'), '5');
+      assert.equal(Buffer.from(await body.get('document').arrayBuffer()).toString('base64'), png);
+    }
+  };
+  const forward = imageForwarder(api, () => ({chat_id: -123, message_thread_id: 5}), true);
+  const image = {type: 'imageGeneration', result: png};
+  const deliver = text => sendText(api, -123, text, 5);
+  await forward('', [image], 'thread', 'first', undefined, deliver);
+  definitive = false;
+  await forward('', [image], 'thread', 'second', undefined, deliver);
+  await forward('', [image], 'thread', 'second', undefined, deliver);
+  assert.deepEqual(calls, ['sendPhoto', 'sendDocument', 'sendPhoto', 'sendMessage']);
+});
+
+test('text, one photo and albums keep their content in the linked topic', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-album-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  await writeFile(join(dir, 'first (1).png'), Buffer.from(png, 'base64'));
+  const calls = [];
+  const api = async (method, body) => calls.push({method, body});
+  const forward = imageForwarder(api, () => ({chat_id: -1001234, message_thread_id: 51}), true);
+  const deliver = text => sendText(api, -1001234, text, 51);
+  const reply = (text, turn) => forward(text, [], 'session', turn, dir, deliver);
+  const first = '![Первый](<first (1).png>)';
+  const second = '![Второй](https://example.org/second.jpg)';
+  await reply(first, 'one');
+  await reply(`Это ${first} вариант.`, 'caption');
+  await reply(`${first} ${second}`, 'album');
+  await reply(`До: ${first}.\nПосле: ${second}.\nКонец.`, 'mixed');
+  assert.deepEqual(calls.map(call => call.method), ['sendPhoto', 'sendPhoto', 'sendMediaGroup', 'sendMediaGroup']);
+  assert.equal(calls[0].body.get('caption'), 'Первый');
+  assert.equal(calls[1].body.get('caption'), 'Это Первый вариант.');
+  const bare = JSON.parse(calls[2].body.get('media'));
+  assert.deepEqual(bare, [{type: 'photo', media: 'attach://image0', caption: 'Первый'},
+    {type: 'photo', media: 'https://example.org/second.jpg', caption: 'Второй'}]);
+  const mixed = JSON.parse(calls[3].body.get('media'));
+  assert.equal(mixed[0].caption, 'До: Первый.\nПосле: Второй.\nКонец.');
+  assert.equal(mixed[1].caption, undefined);
+  for (const {body} of calls) {
+    assert.equal(body.get('chat_id'), '-1001234');
+    assert.equal(body.get('message_thread_id'), '51');
+  }
+  assert.equal(Buffer.from(await calls[3].body.get('image0').arrayBuffer()).toString('base64'), png);
+  calls.length = 0;
+  const long = '🍊'.repeat(2400);
+  const links = Array.from({length: 12}, (_, i) => `![](https://example.org/${i}.jpg)`);
+  await reply(long + '\n' + links.join(' '), 'long');
+  assert.deepEqual(calls.map(call => call.method), ['sendMessage', 'sendMessage', 'sendMediaGroup', 'sendMediaGroup']);
+  assert.equal(calls.slice(0, 2).map(call => call.body.text).join(''), long);
+  const albums = calls.slice(2).map(call => JSON.parse(call.body.get('media')));
+  assert.deepEqual(albums.map(album => album.length), [10, 2]);
+  assert.deepEqual(albums.flat().map(item => item.media), links.map(link => link.slice(4, -1)));
+});
+
+test('an ambiguous album upload preserves its caption and never retries its pictures', async () => {
+  const methods = [], messages = [];
+  const api = async method => {
+    methods.push(method);
+    throw new Error('No response');
+  };
+  const forward = imageForwarder(api, () => ({chat_id: 123}), true);
+  const pics = '![](https://example.org/1.jpg) ![](https://example.org/2.jpg)';
+  const deliver = text => messages.push(text);
+  await forward('Caption\n' + pics, [], 't', 'turn', undefined, deliver);
+  await forward(pics, [], 't', 'turn', undefined, deliver);
+  assert.deepEqual(methods, ['sendMediaGroup']);
+  assert.deepEqual(messages, ['Caption\n' + ui.imageUnavailable]);
 });
 
 test('live async question replies steer the exact turn and item without entering the queue', {timeout: 5000}, async t => {
@@ -386,6 +575,12 @@ test('the WSL helper switches a live subscription and the old thread stops forwa
 });
 
 test('forum control keeps two sessions isolated through concurrent attach, restart and topic lifecycle', {timeout: 10000}, async t => {
+  const previousSetting = process.env.TELEGRAM_FORWARD_IMAGES;
+  process.env.TELEGRAM_FORWARD_IMAGES = 'true';
+  t.after(() => {
+    if (previousSetting === undefined) delete process.env.TELEGRAM_FORWARD_IMAGES;
+    else process.env.TELEGRAM_FORWARD_IMAGES = previousSetting;
+  });
   const dir = await mkdtemp(join(tmpdir(), 'tg-forum-'));
   const socket = join(dir, 'codex.sock');
   const server = createServer();
@@ -424,9 +619,10 @@ test('forum control keeps two sessions isolated through concurrent attach, resta
     }
     ws.send(JSON.stringify(result ? {id, result} : {id, error: {message: method}}));
   }));
-  const reactions = [];
+  const reactions = [], photoTopics = [];
   const api = async (method, body) => {
     calls.push(method);
+    if (method === 'sendPhoto') photoTopics.push(body.get('message_thread_id'));
     if (method === 'setMessageReaction') {
       reactions.push(body);
       if (body.message_id === 502) throw new Error('reaction unavailable');
@@ -453,7 +649,7 @@ test('forum control keeps two sessions isolated through concurrent attach, resta
   assert.equal(a, again);
   assert.equal(calls.filter(x => x === 'createForumTopic').length, 2);
   assert.equal(bridge.entries[first].title, 'Session 1');
-  for (const name of ['use-this-session', 'bot.js', 'forum.js', 'messages.js', 'package.json'])
+  for (const name of ['use-this-session', 'bot.js', 'forum.js', 'images.js', 'incoming.js', 'messages.js', 'package.json'])
     await copyFile(new URL(`./${name}`, import.meta.url), join(dir, name));
   await symlink(new URL('./node_modules', import.meta.url).pathname, join(dir, 'node_modules'), 'dir');
   const helperEnv = {...process.env, TELEGRAM_GROUP_ID: String(group), CODEX_THREAD_ID: first};
@@ -496,10 +692,14 @@ test('forum control keeps two sessions isolated through concurrent attach, resta
   assert.ok((await bridge.attach(first)).includes(ui.topicState.closed));
   assert.equal(calls.filter(x => x === 'createForumTopic').length, 2);
   const before = sent.length;
-  for (const ws of wss.clients) for (const threadId of [first, second])
+  for (const ws of wss.clients) for (const threadId of [first, second]) {
+    ws.send(JSON.stringify({method: 'item/completed', params: {threadId, turnId: 'turn',
+      item: {type: 'imageGeneration', status: 'completed', result: png}}}));
     ws.send(JSON.stringify({method: 'item/completed', params: {threadId, item: {type: 'agentMessage', text: threadId}}}));
+  }
   await new Promise(resolve => setTimeout(resolve, 30));
   assert.equal(sent.filter(x => x.text === first).length, 0);
+  assert.deepEqual(photoTopics, ['102']);
   assert.ok(sent.slice(before).some(x => x.text === second && x.message_thread_id === 102));
   assert.ok((await bridge.action('reopen', first)).includes(ui.topicState.open));
   const serviceMessage = {chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: 7}, message_thread_id: 101};
@@ -1056,4 +1256,162 @@ test('manual topic rename during activity edit retains the new title', async t =
   assert.equal(bridge.entries[thread].title, 'Manual title');
   assert.equal(bridge.entries[thread].iconId, lightning);
   bridge.stopWatch(thread);
+});
+
+function enableImageInput(t) {
+  const previous = process.env.TELEGRAM_FORWARD_IMAGES;
+  process.env.TELEGRAM_FORWARD_IMAGES = 'true';
+  t.after(() => {
+    if (previous === undefined) delete process.env.TELEGRAM_FORWARD_IMAGES;
+    else process.env.TELEGRAM_FORWARD_IMAGES = previous;
+  });
+}
+
+test('a private Telegram album spans polls and a restart and enters its original Codex queue once', async t => {
+  enableImageInput(t);
+  const dir = await mkdtemp(join(tmpdir(), 'tg-inbound-'));
+  const directory = pathToFileURL(dir + '/');
+  const socket = join(dir, 'daemon.sock');
+  const server = createServer();
+  const wss = new WebSocketServer({server});
+  t.after(async () => {
+    for (const ws of wss.clients) ws.terminate();
+    wss.close(); server.close();
+    await rm(dir, {recursive: true, force: true});
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  const events = [], files = [];
+  wss.on('connection', ws => ws.on('message', async raw => {
+    const {id, method, params} = JSON.parse(raw);
+    if (id === undefined) return;
+    let result = {};
+    if (method === 'initialize') assert.equal(params.capabilities.experimentalApi, true);
+    if (method === 'thread/queue/add') {
+      const input = [];
+      for (const item of params.input) {
+        if (item.type === 'text') input.push(item);
+        else {
+          assert.equal(item.type, 'localImage');
+          assert.equal((await stat(item.path)).mode & 0o777, 0o600);
+          input.push({type: 'image', url: 'data:image/png;base64,' + (await readFile(item.path)).toString('base64')});
+        }
+      }
+      events.push(['queue', params.threadId, input.map(i => i.text ?? i.url.split(',')[1])]);
+      result = {queuedSubmission: {id: 'accepted', clientUserMessageId: params.clientUserMessageId, input}};
+    }
+    ws.send(JSON.stringify({id, result}));
+  }));
+  let currentTime = Date.now(), selected = 'first', polls = [];
+  t.mock.method(Date, 'now', () => currentTime);
+  const chat = {id: 7, type: 'private'};
+  const photo = (id, file, more = {}) => ({message_id: id, from: {id: 7}, chat, photo: [
+    {file_id: file, width: 200, height: 100}, {file_id: 'thumbnail', width: 20, height: 10}], ...more});
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(options.redirect, 'error');
+    assert.match(url, /^https:\/\/api\.telegram\.org\/file\/bot99:test\/photos\/(a|b)\.png$/);
+    return new Response(Buffer.from(url.endsWith('/a.png') ? png : orangePng, 'base64'));
+  });
+  const api = async (method, body) => {
+    if (method === 'getUpdates') {
+      const next = polls.shift();
+      if (!next) throw Error('stop polling');
+      if (!next.length) currentTime += 2500;
+      return next;
+    }
+    if (method === 'getFile') {
+      files.push(body.file_id);
+      return {file_path: 'photos/' + body.file_id + '.png'};
+    }
+    if (method === 'setMessageReaction') { events.push(['ack', body.message_id]); return true; }
+    if (method === 'sendMessage') { events.push(['notice', body.text]); return true; }
+    assert.fail(method);
+  };
+  api.download = telegram('99:test').download;
+  const run = () => {
+    const images = imageInbox(api, socket, '99', m => privateOwner(m, 7) && selected, {}, () => {}, directory);
+    return assert.rejects(inbox(api, '99', m => { if (m.text) events.push(['text', m.text]); }, directory, false, images), /stop polling/);
+  };
+  polls = [[{update_id: 40, message: photo(12, 'b', {media_group_id: 'album', caption: 'Второй'})}]];
+  await run();
+  const checkpoint = JSON.parse(await readFile(join(dir, '.offset-99'), 'utf8'));
+  assert.equal(checkpoint.offset, 41);
+  assert.equal(checkpoint.pending[0].thread, 'first');
+  assert.deepEqual(events, []);
+  selected = 'second';
+  const first = photo(11, 'a', {media_group_id: 'album', caption: 'Сравни:'});
+  polls = [[{update_id: 41, message: first}, {update_id: 42, message: first},
+    {update_id: 43, message: {message_id: 13, chat, from: {id: 7}, text: 'Следующая задача'}}], [],
+    [{update_id: 44, message: photo(14, 'a', {media_group_id: 'album'})},
+      {update_id: 45, message: photo(15, 'b')},
+      {update_id: 46, message: {message_id: 16, chat, from: {id: 7}, caption: '/status',
+        document: {file_id: 'a', mime_type: 'image/png'}}},
+      {update_id: 47, message: photo(17, 'forbidden', {from: {id: 8}})}]];
+  await run();
+  assert.deepEqual(files, ['a', 'b', 'b', 'a']);
+  assert.deepEqual(events, [
+    ['queue', 'first', ['Сравни:', png, 'Второй', orangePng]], ['ack', 11], ['ack', 12],
+    ['text', 'Следующая задача'], ['notice', ui.lateAlbum], ['queue', 'second', [orangePng]], ['ack', 15],
+    ['queue', 'second', ['/status', png]], ['ack', 16],
+  ]);
+  assert.deepEqual(await readdir(join(dir, '.telegram-images-99')), []);
+});
+
+test('forum albums isolate the owner and open topic, and a failed download never submits a partial task', async t => {
+  enableImageInput(t);
+  const dir = await mkdtemp(join(tmpdir(), 'tg-inbound-forum-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const group = -1001234567890;
+  const bridge = new ForumBridge({api: null, owner: 7, group, tokenId: '99', dir});
+  bridge.entries = {first: {state: 'open', topicId: 2}, second: {state: 'open', topicId: 3},
+    closed: {state: 'closed', topicId: 4}};
+  const album = (id, topic, extra = {}) => ({chat: {id: group, type: 'supergroup', is_forum: true},
+    from: {id: 7}, message_id: id, message_thread_id: topic, media_group_id: 'same', is_topic_message: true,
+    photo: [{file_id: String(id), width: 2, height: 2}], ...extra});
+  const calls = [], submitted = [], replies = [];
+  const api = async (_, body) => { calls.push(body.file_id); return {file_path: body.file_id}; };
+  api.download = async path => Buffer.from(path === '5' ? '' : png, 'base64');
+  const images = incomingImages({api, root: dir, route: m => bridge.imageThread(m), questions: bridge.questions,
+    steer: () => {}, reply: (m, text) => replies.push([m.message_thread_id, text]), acknowledge: () => {},
+    submit: (thread, input) => { submitted.push([thread, input.map(i => i.type)]); return true; }});
+  const pending = [];
+  for (const m of [album(1, 2), album(2, 3), album(3, 2), album(4, 2, {from: {id: 8}}), album(5, 3),
+    album(6, 1), album(7, 4), album(8, 22), album(9, 2, {from: {id: 7, is_bot: true}})])
+    collectUpdate(pending, new Map(), m, images.route, Date.now());
+  const groups = pending.filter(d => d.parts);
+  assert.equal(groups.length, 2);
+  for (const group of groups) await images.deliver(group);
+  assert.deepEqual(calls, ['1', '3', '2', '5']);
+  assert.deepEqual(submitted, [['first', ['localImage', 'localImage']]]);
+  assert.deepEqual(replies, [[3, ui.imageInputFailed]]);
+  bridge.entries.first.state = 'closed';
+  await images.deliver(groups[0]);
+  assert.equal(calls.length, 4);
+  assert.deepEqual(await readdir(dir), []);
+});
+
+test('unconfirmed image submission retains its files and only confirmed input receives a reaction', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-unknown-media-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  enableImageInput(t);
+  const notices = [], files = [], reactions = [];
+  let definitive = false;
+  const api = async () => ({file_path: 'photos/file.png'});
+  api.download = async () => Buffer.from(png, 'base64');
+  const options = {api, root: dir, route: () => 'thread', questions: {}, steer: () => {}, reply: (_, msg) => notices.push(msg),
+    acknowledge: message => reactions.push(message.message_id), submit: async (_, input) => {
+      files.push(input[0].path);
+      throw Object.assign(new Error('refused or unknown'), {definitive});
+    }};
+  const data = {thread: 'thread', parts: [{chat: {id: 7, type: 'private'}, message_id: 5, fileId: 'pixel'}]};
+  const images = incomingImages(options);
+  await images.deliver(data);
+  definitive = true;
+  await images.deliver(data);
+  assert.deepEqual(notices, [ui.queueFailed, ui.queueFailed]);
+  assert.deepEqual(reactions, []);
+  assert.deepEqual(await readFile(files[0]), Buffer.from(png, 'base64'));
+  await assert.rejects(stat(files[1]), {code: 'ENOENT'});
+  process.env.TELEGRAM_FORWARD_IMAGES = 'false';
+  assert.equal(incomingImages(options), undefined);
 });

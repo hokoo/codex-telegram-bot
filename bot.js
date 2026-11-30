@@ -1,4 +1,6 @@
 import { ui } from './messages.js';
+import { GeneratedImages, imageForwarder } from './images.js';
+import { collectUpdate, downloadTelegramFile, incomingImages } from './incoming.js';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { on, once } from 'node:events';
@@ -11,16 +13,19 @@ import WebSocket from 'ws';
 
 const exec = promisify(execFile);
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// A queue receipt can echo ten 20 MiB images as base64 in one WebSocket frame.
+const albumPayloadLimit = 280 * 1024 * 1024;
 
-function telegram(token) {
-  return async (method, body, { noRetry = false } = {}) => {
+export function telegram(token) {
+  const api = async (method, body, { noRetry = false } = {}) => {
     for (;;) {
       let response;
       try {
         response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(body),
+          ...(body instanceof FormData ? { body } : {
+            headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+          }),
           signal: AbortSignal.timeout(45000),
         });
       } catch {
@@ -50,6 +55,8 @@ function telegram(token) {
       throw error;
     }
   };
+  api.download = path => downloadTelegramFile(token, path);
+  return api;
 }
 
 export async function sendText(api, owner, text, topicId) {
@@ -186,11 +193,14 @@ export class QuestionReplies {
 
 export async function watch(socketPath, defaultThread, ready, deliver, selectionFile, signal, events = {}) {
   let active;
+  let cwd;
   let requested;
   let desired = defaultThread;
+  const generated = new GeneratedImages();
+  let imageTurn;
   let nextId = 3;
   const pending = new Map();
-  const ws = new WebSocket(`ws+unix://${socketPath}:/`, { handshakeTimeout: 10000 });
+  const ws = new WebSocket(`ws+unix://${socketPath}:/`, { handshakeTimeout: 10000, maxPayload: albumPayloadLimit });
   const abort = () => ws.terminate();
   signal?.addEventListener('abort', abort, { once: true });
   if (signal?.aborted) abort();
@@ -219,6 +229,13 @@ export async function watch(socketPath, defaultThread, ready, deliver, selection
     requested = desired;
     send({ id: 2, method: 'thread/resume', params: { threadId: requested, excludeTurns: true } });
   }
+  async function forwardReply(text, turnId) {
+    try {
+      await events.images?.(text, generated.items, active, turnId, cwd, deliver);
+    } finally {
+      await generated.clear();
+    }
+  }
   function readSelection() {
     let selected = defaultThread;
     try {
@@ -241,6 +258,7 @@ export async function watch(socketPath, defaultThread, ready, deliver, selection
     await once(ws, 'open');
     send({ id: 1, method: 'initialize', params: {
       clientInfo: { name: 'codex_telegram_bridge', version: '1' },
+      capabilities: {optOutNotificationMethods: ['thread/queue/changed']},
     } });
     for await (const [raw] of messages) {
       const msg = JSON.parse(raw);
@@ -274,7 +292,10 @@ export async function watch(socketPath, defaultThread, ready, deliver, selection
       } else if (msg.method === undefined && msg.id === 2) {
         if (msg.result?.thread?.id !== requested) throw new Error('Codex returned a different session');
         const previous = active;
+        await generated.clear();
+        imageTurn = undefined;
         active = requested;
+        cwd = msg.result.cwd || msg.result.thread.cwd;
         requested = undefined;
         clearTimeout(timer);
         ready(active, msg.result.thread, steer);
@@ -284,21 +305,35 @@ export async function watch(socketPath, defaultThread, ready, deliver, selection
       } else if (active && msg.params?.threadId === active) {
         const { item, turn } = msg.params;
         if (msg.method === 'thread/status/changed') await events.status?.(active, msg.params.status);
-        if (msg.method === 'turn/completed') await events.turnEnded?.(active, turn?.id);
-        if (msg.method === 'item/completed' && item?.type === 'agentMessage' && item.delivery === 'async' &&
-            Array.isArray(item.questions) && item.questions.length &&
+        if (msg.method === 'turn/completed') {
+          if (generated.items.length && imageTurn === turn?.id) await forwardReply('', imageTurn);
+          await events.turnEnded?.(active, turn?.id);
+        }
+        if (msg.method === 'item/completed' && item &&
             (!item.moderation?.moderated || item.moderation.display?.mode === 'show') &&
             !['hide', 'block'].includes(item.moderation?.display?.mode)) {
-          await events.questions?.(active, msg.params.turnId, item);
-        } else if (msg.method === 'item/completed' && item?.type === 'agentMessage' && item.text &&
-            (!item.moderation?.moderated || item.moderation.display?.mode === 'show') &&
-            !['hide', 'block'].includes(item.moderation?.display?.mode)) {
-          await deliver(item.text);
+          if (item.type === 'agentMessage') {
+            if (item.delivery === 'async' && Array.isArray(item.questions) && item.questions.length) {
+              await events.questions?.(active, msg.params.turnId, item);
+            } else if (item.text) {
+              if (events.images && item.phase !== 'commentary' && item.delivery !== 'async') {
+                if (generated.items.length && msg.params.turnId !== imageTurn) await forwardReply('', imageTurn);
+                await forwardReply(item.text, msg.params.turnId);
+              } else if (events.images) {
+                await events.images(item.text, [], active, msg.params.turnId, cwd, deliver);
+              } else await deliver(item.text);
+            }
+          } else if (events.images && item.type === 'imageGeneration' && item.status === 'completed' && !item.failure) {
+            if (generated.items.length && msg.params.turnId !== imageTurn) await forwardReply('', imageTurn);
+            imageTurn = msg.params.turnId;
+            await generated.add(item);
+          }
         } else if (msg.method === 'turn/completed' && turn?.status === 'failed') {
           await deliver(ui.turnFailed);
         }
       }
     }
+    if (generated.items.length && !signal?.aborted && desired === active) await forwardReply('', imageTurn);
     throw new Error(ui.connectionClosed);
   } finally {
     for (const request of pending.values()) {
@@ -310,6 +345,7 @@ export async function watch(socketPath, defaultThread, ready, deliver, selection
     signal?.removeEventListener('abort', abort);
     await messages.return();
     ws.terminate();
+    await generated.clear();
   }
 }
 
@@ -322,6 +358,26 @@ export function queuePrompt(socketPath, thread, text) {
 export async function queueTelegramPrompt(api, socketPath, thread, message, text) {
   await queuePrompt(socketPath, thread, text);
   await acknowledgeMessage(api, message);
+}
+
+export function imageInbox(api, socketPath, tokenId, route, questions, steer, directory = new URL('.', import.meta.url)) {
+  return incomingImages({
+    api, root: fileURLToPath(new URL(`.telegram-images-${tokenId}/`, directory)), route, questions, steer,
+    reply: (message, text) => sendText(api, message.chat.id, text, message.message_thread_id),
+    acknowledge: message => acknowledgeMessage(api, message),
+    submit: (threadId, input, clientUserMessageId) => withCodex(socketPath, async rpc => {
+      const result = await rpc('thread/queue/add', {threadId, input, clientUserMessageId});
+      const receipt = result?.queuedSubmission;
+      if (!receipt?.id || receipt.clientUserMessageId !== clientUserMessageId)
+        throw new Error('Codex did not confirm the image submission');
+      const copies = receipt.input?.filter(item => item.type === 'image' &&
+        (item.fileId || item.url?.startsWith('data:image/'))) || [];
+      // Match codex queue --resume. A resume failure does not undo the confirmed submission.
+      try { await rpc('thread/resume', {threadId, excludeTurns: true}); }
+      catch { console.error('Image queued, but Codex did not confirm resume.'); }
+      return copies.length === input.filter(item => item.type === 'localImage').length;
+    }, true),
+  });
 }
 
 async function acknowledgeMessage(api, message) {
@@ -350,8 +406,8 @@ export function parseGroupId(raw) {
   return id;
 }
 
-export async function withCodex(socketPath, run) {
-  const ws = new WebSocket(`ws+unix://${socketPath}:/`, { handshakeTimeout: 10000 });
+export async function withCodex(socketPath, run, experimental = false) {
+  const ws = new WebSocket(`ws+unix://${socketPath}:/`, { handshakeTimeout: 10000, maxPayload: albumPayloadLimit });
   let nextId = 1;
   const pending = new Map();
   ws.on('message', raw => {
@@ -386,7 +442,8 @@ export async function withCodex(socketPath, run) {
   const timeout = setTimeout(() => ws.terminate(), 30000);
   try {
     await once(ws, 'open');
-    await rpc('initialize', { clientInfo: { name: 'codex_telegram_bridge', version: '1' } });
+    await rpc('initialize', { clientInfo: { name: 'codex_telegram_bridge', version: '1' },
+      capabilities: {experimentalApi: experimental, optOutNotificationMethods: ['thread/queue/changed']} });
     ws.send(JSON.stringify({ method: 'initialized' }));
     return await run(rpc);
   } finally {
@@ -419,6 +476,11 @@ export async function listSessions(socketPath, includedThreadIds) {
   });
 }
 
+export function privateOwner(message, owner) {
+  return message?.chat?.type === 'private' && message.chat.id === owner &&
+    message.from?.id === owner && !message.from.is_bot;
+}
+
 export async function handleMessage(message, owner, thread, enqueue, reply, botUsername, questions, steer) {
   const text = addressedText(message?.text, botUsername);
   if (text === null) return;
@@ -427,8 +489,7 @@ export async function handleMessage(message, owner, thread, enqueue, reply, botU
     await reply(`TELEGRAM_GROUP_ID=${message.chat.id}${message.chat.is_forum ? message.message_thread_id ? ui.topicId(message.message_thread_id) : '' : ui.enableTopics}`, message);
     return;
   }
-  if (message?.chat?.type !== 'private' || message.from?.is_bot ||
-      message.chat.id !== owner || message.from?.id !== owner || !text?.trim()) return;
+  if (!privateOwner(message, owner) || !text?.trim()) return;
   if (questions && await questions.answer(message, thread, steer, value => reply(value, message))) return;
   if (text === '/id' || text.startsWith('/id ')) {
     await reply(String(owner));
@@ -446,8 +507,8 @@ export async function handleMessage(message, owner, thread, enqueue, reply, botU
   }
 }
 
-const updates = (api, offset, callbacks = false) => api('getUpdates', {
-  offset, timeout: 30, allowed_updates: callbacks ? ['message', 'callback_query'] : ['message'],
+const updates = (api, offset, callbacks = false, timeout = 30) => api('getUpdates', {
+  offset, timeout, allowed_updates: callbacks ? ['message', 'callback_query'] : ['message'],
 });
 
 async function discoverId(api) {
@@ -466,28 +527,54 @@ async function discoverId(api) {
   }
 }
 
-export async function inbox(api, tokenId, handle, dir = new URL('.', import.meta.url), callbacks = false) {
+export async function inbox(api, tokenId, handle, dir = new URL('.', import.meta.url), callbacks = false, images) {
   const file = new URL(`.offset-${tokenId}`, dir);
   const tmp = new URL(file.href + '.tmp');
   let offset;
+  let pending = [];
+  let recentAlbums = new Map();
   try {
     const saved = JSON.parse(await readFile(file, 'utf8'));
     // After a week of inactivity Telegram may randomize the next update ID.
-    if (Date.now() - saved.time < 6 * 86400000) offset = saved.offset;
+    if (Date.now() - saved.time < 6 * 86400000) {
+      offset = saved.offset;
+      pending = saved.pending || [];
+      recentAlbums = new Map(saved.albums);
+    }
   } catch (err) {
     if (err.code !== 'ENOENT') throw err;
   }
+  async function save() {
+    await writeFile(tmp, JSON.stringify({offset, time: Date.now(),
+      ...(pending.length ? {pending} : {}), ...(recentAlbums.size ? {albums: [...recentAlbums]} : {})}), {mode: 0o600});
+    await rename(tmp, file);
+  }
+  async function dispatchReady(now, endOfPoll) {
+    while (pending.length) {
+      const item = pending[0];
+      if (item.group && !item.late && item.parts.length < 10 && (!endOfPoll || item.readyAt > now)) return;
+      pending.shift();
+      if (item.group && !item.late) recentAlbums.set(item.group, now);
+      // Claim before submission. A restart must never execute a task twice.
+      await save();
+      if (item.parts) await images?.deliver(item);
+      else await handle(item.message);
+    }
+  }
   for (;;) {
-    const batch = await updates(api, offset, callbacks);
-    // An empty poll has acknowledged the previous offset on Telegram's side.
-    if (!batch.length) offset = undefined;
+    const batch = await updates(api, offset, callbacks, pending.length ? 1 : 30);
+    const now = Date.now();
+    for (const [key, at] of recentAlbums) if (now - at >= 86400000) recentAlbums.delete(key);
     for (const update of batch) {
       offset = update.update_id + 1;
-      // Record before submitting: restarting must never execute a task twice.
-      await writeFile(tmp, JSON.stringify({ offset, time: Date.now() }), { mode: 0o600 });
-      await rename(tmp, file);
-      await handle(update.callback_query || update.message);
+      collectUpdate(pending, recentAlbums, update.callback_query || update.message, images?.route, now);
+      // A command can change the routing of the very next update in this poll.
+      await dispatchReady(now, false);
     }
+    await dispatchReady(now, true);
+    // Persist unfinished albums before acknowledging their offsets to Telegram.
+    if (batch.length && pending.length) await save();
+    if (!batch.length && !pending.length) offset = undefined;
   }
 }
 
@@ -518,7 +605,9 @@ async function main() {
     const bridge = new ForumBridge({ api, owner, group: groupId, tokenId: token.split(':')[0], socketPath,
       botUsername, defaultProjectDir: process.env.TELEGRAM_DEFAULT_PROJECT_DIR });
     await bridge.start();
-    await inbox(api, token.split(':')[0], m => bridge.handle(m), undefined, true);
+    const images = imageInbox(api, socketPath, token.split(':')[0], m => bridge.imageThread(m),
+      bridge.questions, id => bridge.watchers.get(id)?.steer);
+    await inbox(api, token.split(':')[0], m => bridge.handle(m), undefined, true, images);
     return;
   }
   const thread = process.env.BRIDGE_THREAD_ID || '';
@@ -540,17 +629,20 @@ async function main() {
     console.log(`Connected to Codex session ${id}. Waiting for messages.`);
     connected();
   }, deliver, new URL('./.bridge-thread', import.meta.url), undefined, {
+    images: imageForwarder(api, () => ({ chat_id: owner })),
     questions: (id, turn, item) => questions.publish(id, turn, item, owner),
     turnEnded: (id, turn) => questions.endTurn(id, turn),
   });
   await Promise.race([ready, session]);
+  const images = imageInbox(api, socketPath, token.split(':')[0], m => privateOwner(m, owner) && activeThread,
+    questions, id => id === activeThread && steer);
   await Promise.race([session, inbox(api, token.split(':')[0],
     m => {
       const target = activeThread;
       return handleMessage(m, owner, target, text => queueTelegramPrompt(api, socketPath, target, m, text),
         (text, message) => message ? sendText(api, message.chat.id, text, message.message_thread_id) : deliver(text),
         botUsername, questions, steer);
-    })]);
+    }, undefined, false, images)]);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

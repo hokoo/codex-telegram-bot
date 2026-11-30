@@ -1,4 +1,5 @@
 import { ui } from './messages.js';
+import { imageForwarder } from './images.js';
 import { createConnection, createServer } from 'node:net';
 import { lstat, stat, chmod, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
@@ -104,6 +105,12 @@ export class ForumBridge {
     let resolve, reject, connected = false;
     const ready = new Promise((yes, no) => { resolve = yes; reject = no; });
     const watcher = { abort, ready, task: null, steer: null, status: null };
+    const destination = () => {
+      const entry = this.entries[thread];
+      if (!abort.signal.aborted && entry?.state === 'open')
+        return { chat_id: this.group, message_thread_id: entry.topicId };
+    };
+    const images = imageForwarder(this.api, destination);
     watcher.task = watch(this.socketPath, thread, (_id, metadata, steer) => {
       connected = true;
       watcher.steer = steer;
@@ -112,6 +119,7 @@ export class ForumBridge {
       const entry = this.entries[thread];
       if (entry?.state === 'open') return sendText(this.api, this.group, text, entry.topicId);
     }, undefined, abort.signal, {
+      get images() { return destination() ? images : undefined; },
       questions: (id, turn, item) => {
         const entry = this.entries[id];
         if (entry?.state === 'open') return this.questions.publish(id, turn, item, this.group, entry.topicId);
@@ -522,6 +530,14 @@ export class ForumBridge {
       try { await sendText(this.api, this.group, ui.actionFailed); }
       catch (sendErr) { console.error(`Could not deliver panel error: ${sendErr.message}`); }
     }
+  }
+
+  imageThread(message) {
+    if (message?.chat?.id !== this.group || message.chat.type !== 'supergroup' || !message.chat.is_forum ||
+        message.from?.id !== this.owner || message.from.is_bot || general(message, this.entries)) return;
+    const id = message.message_thread_id;
+    if (topicId(id)) return Object.keys(this.entries).find(key =>
+      this.entries[key].topicId === id && this.entries[key].state === 'open');
   }
 
   async handle(message) {
