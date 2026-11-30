@@ -15,6 +15,34 @@ const exec = promisify(execFile);
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // A queue receipt can echo ten 20 MiB images as base64 in one WebSocket frame.
 const albumPayloadLimit = 280 * 1024 * 1024;
+const queueReactionUpdates = new Map();
+
+function telegramMessageId(bot, messages) {
+  return `telegram-message:${bot}:${messages[0].chat.id}:${messages.map(message => message.message_id).join(',')}`;
+}
+
+async function react(api, message, emoji) {
+  try {
+    await api('setMessageReaction', {
+      chat_id: message.chat.id,
+      message_id: message.message_id,
+      reaction: emoji ? [{ type: 'emoji', emoji }] : [],
+    }, { noRetry: true });
+  } catch (err) {
+    console.error(`Could not update the Telegram reaction: ${err.message}`);
+  }
+}
+
+export function reactToCodexMessage(api, bot, chat, clientId) {
+  const prefix = `telegram-message:${bot}:${chat}:`;
+  if (typeof clientId !== 'string' || !clientId.startsWith(prefix)) return;
+  const ids = clientId.slice(prefix.length).split(',').map(Number);
+  if (ids.length > 10 || !ids.every(id => Number.isSafeInteger(id) && id > 0)) return;
+  const update = () => Promise.all(ids.map(message_id => react(api, {chat: {id: chat}, message_id}, '👨‍💻')));
+  const pending = queueReactionUpdates.get(clientId);
+  if (pending) pending.update = Promise.resolve(pending.update).then(update);
+  else void update();
+}
 
 export function telegram(token) {
   const api = async (method, body, { noRetry = false } = {}) => {
@@ -180,8 +208,7 @@ export class QuestionReplies {
       questionItemId: item.questionItemId, question: item.question, answer: message.text.trim(),
     }])}\n</send_user_message_question_reply>`;
     try {
-      await steer(thread, item.turn, envelope);
-      await acknowledgeMessage(this.api, message);
+      await steer(thread, item.turn, envelope, telegramMessageId(this.bot, [message]));
     } catch (err) {
       await reply(ui.answerUnconfirmed(err.message));
     } finally {
@@ -207,7 +234,7 @@ export async function watch(socketPath, defaultThread, ready, deliver, selection
   const messages = on(ws, 'message', { close: ['close'] });
   const timer = setTimeout(() => ws.terminate(), 15000);
   const send = (msg) => ws.send(JSON.stringify(msg));
-  const steer = (threadId, turnId, text) => new Promise((resolve, reject) => {
+  const steer = (threadId, turnId, text, clientUserMessageId) => new Promise((resolve, reject) => {
     const id = nextId++;
     const timer = setTimeout(() => {
       pending.delete(id);
@@ -216,7 +243,7 @@ export async function watch(socketPath, defaultThread, ready, deliver, selection
     pending.set(id, { resolve, reject, timer });
     try {
       send({ id, method: 'turn/steer', params: {
-        threadId, expectedTurnId: turnId, input: [{ type: 'text', text }],
+        threadId, expectedTurnId: turnId, clientUserMessageId, input: [{ type: 'text', text }],
       } });
     } catch (err) {
       clearTimeout(timer);
@@ -304,6 +331,7 @@ export async function watch(socketPath, defaultThread, ready, deliver, selection
         resumeDesired();
       } else if (active && msg.params?.threadId === active) {
         const { item, turn } = msg.params;
+        if (msg.method === 'item/started' && item?.type === 'userMessage') events.userMessage?.(item.clientId);
         if (msg.method === 'thread/status/changed') await events.status?.(active, msg.params.status);
         if (msg.method === 'turn/completed') {
           if (generated.items.length && imageTurn === turn?.id) await forwardReply('', imageTurn);
@@ -349,15 +377,30 @@ export async function watch(socketPath, defaultThread, ready, deliver, selection
   }
 }
 
-export function queuePrompt(socketPath, thread, text) {
-  return exec('codex', [
-    'queue', '--resume', '--remote', `unix://${socketPath}`, '--thread', thread, `--message=${text}`,
-  ], { timeout: 30000 });
+async function queueTelegramInput(api, socketPath, bot, threadId, messages, input) {
+  const clientUserMessageId = telegramMessageId(bot, messages);
+  const pending = {};
+  queueReactionUpdates.set(clientUserMessageId, pending);
+  try {
+    return await withCodex(socketPath, async rpc => {
+      const result = await rpc('thread/queue/add', {threadId, input, clientUserMessageId});
+      const receipt = result?.queuedSubmission;
+      if (!receipt?.id || receipt.clientUserMessageId !== clientUserMessageId)
+        throw new Error('Codex did not confirm the Telegram submission');
+      // A user item can arrive on the watcher before the receipt on this socket.
+      pending.update ??= Promise.all(messages.map(message => react(api, message, '✍')));
+      try { await rpc('thread/resume', {threadId, excludeTurns: true}); }
+      catch { console.error('Telegram message queued, but Codex did not confirm resume.'); }
+      return receipt;
+    }, true);
+  } finally {
+    await pending.update;
+    queueReactionUpdates.delete(clientUserMessageId);
+  }
 }
 
-export async function queueTelegramPrompt(api, socketPath, thread, message, text) {
-  await queuePrompt(socketPath, thread, text);
-  await acknowledgeMessage(api, message);
+export function queueTelegramPrompt(api, socketPath, bot, thread, message, text) {
+  return queueTelegramInput(api, socketPath, bot, thread, [message], [{type: 'text', text}]);
 }
 
 export function audioInbox({api, socketPath, tokenId, route, questions, steer, handle,
@@ -366,7 +409,8 @@ export function audioInbox({api, socketPath, tokenId, route, questions, steer, h
   return incomingAudio({
     api, root: fileURLToPath(new URL(`.telegram-audio-${tokenId}/`, directory)), route, questions, steer, handle,
     reply: (message, text) => sendText(api, message.chat.id, text, message.message_thread_id),
-    submit: (thread, message, text) => queueTelegramPrompt(api, socketPath, thread, message, text), transcribe,
+    submit: (thread, message, text) => queueTelegramPrompt(api, socketPath, tokenId, thread, message, text),
+    transcribe, transcriptionReaction: (message, active) => react(api, message, active ? '💅' : undefined),
   });
 }
 
@@ -374,32 +418,13 @@ export function imageInbox(api, socketPath, tokenId, route, questions, steer, di
   return incomingImages({
     api, root: fileURLToPath(new URL(`.telegram-images-${tokenId}/`, directory)), route, questions, steer,
     reply: (message, text) => sendText(api, message.chat.id, text, message.message_thread_id),
-    acknowledge: message => acknowledgeMessage(api, message),
-    submit: (threadId, input, clientUserMessageId) => withCodex(socketPath, async rpc => {
-      const result = await rpc('thread/queue/add', {threadId, input, clientUserMessageId});
-      const receipt = result?.queuedSubmission;
-      if (!receipt?.id || receipt.clientUserMessageId !== clientUserMessageId)
-        throw new Error('Codex did not confirm the image submission');
+    submit: async (threadId, input, messages) => {
+      const receipt = await queueTelegramInput(api, socketPath, tokenId, threadId, messages, input);
       const copies = receipt.input?.filter(item => item.type === 'image' &&
         (item.fileId || item.url?.startsWith('data:image/'))) || [];
-      // Match codex queue --resume. A resume failure does not undo the confirmed submission.
-      try { await rpc('thread/resume', {threadId, excludeTurns: true}); }
-      catch { console.error('Image queued, but Codex did not confirm resume.'); }
       return copies.length === input.filter(item => item.type === 'localImage').length;
-    }, true),
+    },
   });
-}
-
-async function acknowledgeMessage(api, message) {
-  try {
-    await api('setMessageReaction', {
-      chat_id: message.chat.id,
-      message_id: message.message_id,
-      reaction: [{ type: 'emoji', emoji: '✍' }],
-    }, { noRetry: true });
-  } catch (err) {
-    console.error(`Could not add the ✍ reaction: ${err.message}`);
-  }
 }
 
 export function addressedText(text, username) {
@@ -644,6 +669,7 @@ async function main() {
     connected();
   }, deliver, new URL('./.bridge-thread', import.meta.url), undefined, {
     images: imageForwarder(api, () => ({ chat_id: owner })),
+    userMessage: clientId => reactToCodexMessage(api, tokenId, owner, clientId),
     questions: (id, turn, item) => questions.publish(id, turn, item, owner),
     turnEnded: (id, turn) => questions.endTurn(id, turn),
   });
@@ -654,7 +680,7 @@ async function main() {
   const receive = audioInbox({api, socketPath, tokenId, route, questions, steer: steerThread,
     handle: m => {
       const target = activeThread;
-      return handleMessage(m, owner, target, text => queueTelegramPrompt(api, socketPath, target, m, text),
+      return handleMessage(m, owner, target, text => queueTelegramPrompt(api, socketPath, tokenId, target, m, text),
         (text, message) => message ? sendText(api, message.chat.id, text, message.message_thread_id) : deliver(text),
         botUsername, questions, steer);
     }});

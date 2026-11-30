@@ -96,7 +96,7 @@ export function collectUpdate(pending, recentAlbums, message, route, now) {
   pending.push({thread, group, parts: [part], late, readyAt: group && !late ? now + albumQuietMs : 0});
 }
 
-export function incomingAudio({api, root, route, questions, steer, reply, submit, handle, transcribe}) {
+export function incomingAudio({api, root, route, questions, steer, reply, submit, handle, transcribe, transcriptionReaction}) {
   return async message => {
     const file = audioFile(message);
     if (!file) return handle(message);
@@ -130,8 +130,13 @@ export function incomingAudio({api, root, route, questions, steer, reply, submit
     }
     let transcript;
     if (transcribe) {
+      const reacting = transcriptionReaction(message, true);
       try { transcript = await transcribe(bytes, extname(path)); }
       catch { /* The original is available for delivery even if dictation fails. */ }
+      finally {
+        await reacting;
+        await transcriptionReaction(message, false);
+      }
       if (route(message) !== thread) {
         await rm(dir, {recursive: true, force: true});
         return;
@@ -153,11 +158,11 @@ export function incomingAudio({api, root, route, questions, steer, reply, submit
   };
 }
 
-export function incomingImages({api, root, route, questions, steer, reply, submit, acknowledge}) {
+export function incomingImages({api, root, route, questions, steer, reply, submit}) {
   if (process.env.TELEGRAM_FORWARD_IMAGES !== 'true') return;
   return {
     route,
-    async deliver({thread, group, parts, late}) {
+    async deliver({thread, parts, late}) {
       parts.sort((a, b) => a.message_id - b.message_id);
       const first = parts[0];
       const allowed = () => {
@@ -196,7 +201,7 @@ export function incomingImages({api, root, route, questions, steer, reply, submi
       }
       let copied;
       try {
-        copied = await submit(thread, input, 'telegram:' + (group || JSON.stringify([first.chat.id, first.message_id])));
+        copied = await submit(thread, input, parts);
       } catch (error) {
         // An unconfirmed submission may still need its files when the queue runs.
         if (error.definitive) await rm(dir, {recursive: true, force: true});
@@ -204,7 +209,6 @@ export function incomingImages({api, root, route, questions, steer, reply, submi
         return;
       }
       if (copied) await rm(dir, {recursive: true, force: true});
-      for (const part of parts) await acknowledge(part);
     },
   };
 }

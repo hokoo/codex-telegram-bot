@@ -5,7 +5,7 @@ import { lstat, stat, chmod, readFile, rename, unlink, writeFile } from 'node:fs
 import { once } from 'node:events';
 import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { addressedText, listSessions, QuestionReplies, queueTelegramPrompt, sendText, watch, withCodex } from './bot.js';
+import { addressedText, listSessions, QuestionReplies, queueTelegramPrompt, reactToCodexMessage, sendText, watch, withCodex } from './bot.js';
 
 const directory = fileURLToPath(new URL('.', import.meta.url));
 const controlPath = join(directory, '.forum-control.sock');
@@ -120,6 +120,7 @@ export class ForumBridge {
       if (entry?.state === 'open') return sendText(this.api, this.group, text, entry.topicId);
     }, undefined, abort.signal, {
       get images() { return destination() ? images : undefined; },
+      userMessage: clientId => reactToCodexMessage(this.api, this.tokenId, this.group, clientId),
       questions: (id, turn, item) => {
         const entry = this.entries[id];
         if (entry?.state === 'open') return this.questions.publish(id, turn, item, this.group, entry.topicId);
@@ -625,7 +626,7 @@ export class ForumBridge {
     }
     if (command.startsWith('/')) return;
     if (this.entries[thread].state !== 'open') return reply(ui.checkReopen);
-    try { await queueTelegramPrompt(this.api, this.socketPath, thread, message, text); }
+    try { await queueTelegramPrompt(this.api, this.socketPath, this.tokenId, thread, message, text); }
     catch { return reply(ui.queueFailed); }
   }
 

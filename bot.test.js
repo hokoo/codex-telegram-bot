@@ -9,7 +9,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { audioInbox, handleMessage, imageInbox, inbox, listSessions, parseGroupId, privateOwner, QuestionReplies, queuePrompt, sendText, telegram, watch } from './bot.js';
+import { audioInbox, handleMessage, imageInbox, inbox, listSessions, parseGroupId, privateOwner, QuestionReplies, queueTelegramPrompt, reactToCodexMessage, sendText, telegram, watch } from './bot.js';
 import { collectUpdate, incomingImages } from './incoming.js';
 import { GeneratedImages, imageForwarder } from './images.js';
 import { ForumBridge, controlRequest, topicLink, topicTitle } from './forum.js';
@@ -333,6 +333,8 @@ test('live async question replies steer the exact turn and item without entering
       if (method === 'turn/steer') {
         steers.push(params);
         ws.send(JSON.stringify({id, result: {turnId: turn}}));
+        ws.send(JSON.stringify({method: 'item/started', params: {threadId: thread, turnId: turn,
+          item: {type: 'userMessage', clientId: params.clientUserMessageId}}}));
       }
     });
   });
@@ -342,6 +344,7 @@ test('live async question replies steer the exact turn and item without entering
       () => {}, undefined, abort.signal, {
         questions: (id, turnId, item) => questions.publish(id, turnId, item, 7, 22),
         turnEnded: (id, turnId) => questions.endTurn(id, turnId),
+        userMessage: clientId => reactToCodexMessage(api, 'bot-1', 7, clientId),
       });
     session.catch(() => {});
   });
@@ -365,7 +368,7 @@ test('live async question replies steer the exact turn and item without entering
   assert.equal(steers.length, 0);
   await handle(second);
   assert.equal(steers.length, 1);
-  assert.deepEqual(reactions, [{chat_id: 7, message_id: 501, reaction: [{type: 'emoji', emoji: '✍'}]}]);
+  assert.deepEqual(reactions, [{chat_id: 7, message_id: 501, reaction: [{type: 'emoji', emoji: '👨‍💻'}]}]);
   assert.deepEqual(replies, []);
   assert.equal(steers[0].expectedTurnId, turn);
   assert.equal(steers[0].threadId, thread);
@@ -431,7 +434,7 @@ test('forum question replies stay in their bound topic and survive a bot restart
   assert.equal(steers.length, 0);
   await bridge.handle(message);
   assert.equal(steers.length, 1);
-  assert.deepEqual(reactions, [{chat_id: group, message_id: 503, reaction: [{type: 'emoji', emoji: '✍'}]}]);
+  assert.deepEqual(reactions, []);
   assert.equal(sent.length, 2);
   assert.deepEqual(steers[0].slice(0, 2), [second, 'turn-2']);
   assert.deepEqual(JSON.parse(steers[0][2].split('\n')[1]), [{
@@ -496,7 +499,7 @@ test('forum IDs use Telegram numeric conversion across supergroup range', () => 
   assert.throws(() => parseGroupId('-1997852516353'), /TELEGRAM_GROUP_ID/);
 });
 
-test('installed codex queue submits Telegram text, audio paths and transcripts', {timeout: 10000}, async t => {
+test('Telegram queues text, audio paths and transcripts with distinct reactions', {timeout: 10000}, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'tg-queue-test-'));
   const path = join(dir, 'daemon.sock');
   const server = createServer();
@@ -512,21 +515,44 @@ test('installed codex queue submits Telegram text, audio paths and transcripts',
   const thread = '00000000-0000-4000-a000-000000000001';
   const text = '--help; echo "$HOME"\ncheck';
   const inputs = [];
+  const textReactions = [];
+  let releaseQueuedReaction, delayedClientId;
+  const reactToText = async (method, body) => {
+    assert.equal(method, 'setMessageReaction');
+    const emoji = body.reaction[0].emoji;
+    if (body.message_id === 3 && emoji === '✍')
+      await new Promise(resolve => { releaseQueuedReaction = resolve; });
+    textReactions.push([body.message_id, emoji]);
+  };
   wss.on('connection', ws => ws.on('message', raw => {
     const {id, method, params} = JSON.parse(raw);
     if (id === undefined) return;
     let result;
     if (method === 'initialize') result = {codexHome: dir, platformFamily: 'unix', platformOs: 'linux', userAgent: 'test'};
-    if (method === 'thread/read') result = {thread: {status: {type: 'idle'}}};
+    if (method === 'thread/resume') {
+      if (delayedClientId) {
+        reactToCodexMessage(reactToText, '99', 7, delayedClientId);
+        releaseQueuedReaction();
+        delayedClientId = undefined;
+      }
+      result = {thread: {id: params.threadId}};
+    }
     if (method === 'thread/queue/add') {
       inputs.push([params.threadId, params.input[0].text]);
+      if (params.input[0].text === 'Fast start')
+        reactToCodexMessage(reactToText, '99', 7, params.clientUserMessageId);
+      if (params.input[0].text === 'Delayed reaction') delayedClientId = params.clientUserMessageId;
       result = {queuedSubmission: {...params, id: 'test-submission'}};
     }
     ws.send(JSON.stringify(result ? {id, result} : {id, error: {code: -32601, message: method}}));
   }));
-  const {stdout} = await queuePrompt(path, thread, text);
-  assert.match(stdout, /Queued message/);
+  const textMessage = {chat: {id: 7}, message_id: 1};
+  await queueTelegramPrompt(reactToText, path, '99', thread, textMessage, text);
   assert.deepEqual(inputs, [[thread, text]]);
+  await queueTelegramPrompt(reactToText, path, '99', thread, {...textMessage, message_id: 2}, 'Fast start');
+  await queueTelegramPrompt(reactToText, path, '99', thread, {...textMessage, message_id: 3}, 'Delayed reaction');
+  assert.deepEqual(textReactions, [[1, '✍'], [2, '👨‍💻'], [3, '✍'], [3, '👨‍💻']]);
+  inputs.length = 1;
 
   const group = -1001234567890;
   const chat = {id: group, type: 'supergroup', is_forum: true};
@@ -548,7 +574,7 @@ test('installed codex queue submits Telegram text, audio paths and transcripts',
       fetched.push(body.file_id);
       return {file_path: body.file_id === 'voice' ? 'voice/file.oga' : 'music/file.mp3'};
     }
-    if (method === 'setMessageReaction') { reactions.push(body.message_id); return true; }
+    if (method === 'setMessageReaction') { reactions.push([body.message_id, body.reaction[0]?.emoji]); return true; }
     if (method === 'sendMessage') { replies.push([body.message_thread_id, body.text]); return true; }
     assert.fail(method);
   };
@@ -561,6 +587,7 @@ test('installed codex queue submits Telegram text, audio paths and transcripts',
     questions: {answer: (message, target) => answers.push([message.reply_to_message.message_id, target, message.text])},
     steer: () => undefined, handle: () => assert.fail('Audio went to the ordinary Telegram handler'),
     transcribe: async (bytes, extension) => {
+      assert.equal(reactions.at(-1)[1], '💅');
       transcribed.push(extension);
       if (extension === '.mp3') throw new Error('dictation unavailable');
       assert.equal(bytes.toString(), 'voice/file.oga');
@@ -571,7 +598,8 @@ test('installed codex queue submits Telegram text, audio paths and transcripts',
   assert.deepEqual(fetched, ['voice', 'audio', 'voice']);
   assert.deepEqual(transcribed, ['.oga', '.mp3', '.oga']);
   assert.deepEqual(answers, [[20, thread, 'Расшифровка']]);
-  assert.deepEqual(reactions, [11, 12]);
+  assert.deepEqual(reactions, [[11, '💅'], [11, undefined], [11, '✍'],
+    [12, '💅'], [12, undefined], [12, '✍'], [16, '💅'], [16, undefined]]);
   assert.deepEqual(replies, [[2, ui.audioTranscriptionFailed], [2, ui.audioInputFailed]]);
   assert.equal(inputs.length, 3);
   for (const [index, suffix, original] of [[1, '.oga', 'voice/file.oga'], [2, '.mp3', 'music/file.mp3']]) {
@@ -999,7 +1027,10 @@ test('new forum session survives repeated buttons, queues its first prompt, and 
     if (method === 'thread/name/set') name = params.name;
     if (method === 'thread/resume') result = {thread: {id: params.threadId, name, status: {type: 'idle'}}};
     if (method === 'thread/read') result = {thread: {status: {type: 'idle'}}};
-    if (method === 'thread/queue/add') { prompts.push(params.input[0].text); result = {queuedSubmission: {id: 'queued'}}; }
+    if (method === 'thread/queue/add') {
+      prompts.push(params.input[0].text);
+      result = {queuedSubmission: {id: 'queued', clientUserMessageId: params.clientUserMessageId}};
+    }
     ws.send(JSON.stringify({id, result}));
   }));
   const api = async (method, body) => {
@@ -1429,7 +1460,7 @@ test('forum albums isolate the owner and open topic, and a failed download never
   const api = async (_, body) => { calls.push(body.file_id); return {file_path: body.file_id}; };
   api.download = async path => Buffer.from(path === '5' ? '' : png, 'base64');
   const images = incomingImages({api, root: dir, route: m => bridge.imageThread(m), questions: bridge.questions,
-    steer: () => {}, reply: (m, text) => replies.push([m.message_thread_id, text]), acknowledge: () => {},
+    steer: () => {}, reply: (m, text) => replies.push([m.message_thread_id, text]),
     submit: (thread, input) => { submitted.push([thread, input.map(i => i.type)]); return true; }});
   const pending = [];
   for (const m of [album(1, 2), album(2, 3), album(3, 2), album(4, 2, {from: {id: 8}}), album(5, 3),

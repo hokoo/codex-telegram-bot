@@ -46,7 +46,7 @@ If the local Codex daemon is stopped, run `codex app-server daemon start`. Use t
    ```
 
 4. Run `npm start` and leave the process running.
-5. Send `/status` to see the connected session UUID. Send “Reply with hello” to test both directions. The bot reacts with ✍ when Codex accepts your message into its queue.
+5. Send `/status` to see the connected session UUID. Send “Reply with hello” to test both directions. ✍️ means the message is queued. 👨‍💻 replaces it when Codex begins processing that message.
 
 Set `TELEGRAM_BOT_LANGUAGE=ru` in `.env` for a Russian interface or `en` for English (default). Restart the bot after changing the setting. It applies to buttons, statuses, instructions and bot replies in both chat modes. Codex messages, session titles and slash commands keep their original text.
 
@@ -81,13 +81,13 @@ For a session created from the Telegram picker, you can recover an unconfirmed t
 
 Send tasks as plain text. If Codex is busy, it handles new messages according to its queue rules. The selected Codex session handles permission requests. Stop the bridge with Ctrl+C.
 
-Send a voice note or audio file of up to 20 MB in a private chat or an open linked topic. The bot keeps the original bytes in the private `.telegram-audio-<bot-id>/` directory and queues its absolute local path with any caption, then reacts with ✍. The file stays on disk for the session to open. You can delete it when you no longer need that path.
+Send a voice note or audio file of up to 20 MB in a private chat or an open linked topic. The bot keeps the original bytes in the private `.telegram-audio-<bot-id>/` directory and queues its absolute local path with any caption. If transcription is enabled, 💅 appears while the bot transcribes the audio. The usual ✍️ and 👨‍💻 reactions mark queueing and processing. The file stays on disk for the session to open. You can delete it when you no longer need that path.
 
 Set `TELEGRAM_TRANSCRIBE_AUDIO=true` in `.env` and restart the bot to add a transcript. The bot sends supported audio to ChatGPT's internal dictation endpoint using the local file-backed ChatGPT login from Codex. If dictation fails, the bot queues the original path and tells you in Telegram. When you reply to a pending Codex question with audio, a successful transcript goes directly to that question.
 
 To send images in both directions, set `TELEGRAM_FORWARD_IMAGES=true` in `.env` and restart the bot. The default is `false`.
 
-**Telegram → Codex.** Send a photo, an image as a file, or an album in your private chat or an open linked topic. Put your instructions in the caption. The bot queues one task containing the images in Telegram order with their captions, then reacts with ✍. A separate text message starts a separate task. The bot accepts JPEG, PNG, GIF and WebP up to 20 MB per image. [Telegram file downloads](https://core.telegram.org/bots/api#getfile)
+**Telegram → Codex.** Send a photo, an image as a file, or an album in your private chat or an open linked topic. Put your instructions in the caption. The bot queues one task containing the images in Telegram order with their captions and updates the reactions as that task moves from the queue into processing. A separate text message starts a separate task. The bot accepts JPEG, PNG, GIF and WebP up to 20 MB per image. [Telegram file downloads](https://core.telegram.org/bots/api#getfile)
 
 Telegram delivers album members individually. The bot waits for two seconds of inactivity or ten items. It saves pending album metadata with the polling offset so it can finish collecting after a restart. If an image arrives after its album was submitted, the bot asks you to resend that image separately. The bridge stages downloads in the private `.telegram-images-<bot-id>/` directory and removes them once Codex confirms it holds its own copies. An unconfirmed submission retains its source files for recovery.
 
@@ -95,7 +95,7 @@ Telegram delivers album members individually. The bot waits for two seconds of i
 
 The bridge collects generated images until the final reply or the end of the turn. Codex must supply the image data or its saved file. A final reply can also embed project files or public photo URLs anywhere in the text, for example `![Before](screenshots/old.png) ![After](screenshots/new.png)`. Local paths may be absolute or relative to the session’s project folder. PNG and JPEG files up to 10 MB go as photos. Larger files, GIFs and WebP images go as documents up to 50 MB.
 
-Codex sends non-blocking questions from `request_user_input_async` as separate messages, one per question, with any available choices. Use **Reply** on the specific question from the same private chat or topic. The bot submits your answer to the active Codex turn and reacts to your reply with ✍ once Codex accepts it. Regular messages enter the queue. Replies to closed questions receive a status message. If the turn has ended, send a new message with your clarification. Approval requests and blocking tools use the Codex interface.
+Codex sends non-blocking questions from `request_user_input_async` as separate messages, one per question, with any available choices. Use **Reply** on the specific question from the same private chat or topic. The bot submits your answer to the active Codex turn and reacts with 👨‍💻 when Codex begins processing it. Regular messages enter the queue. Replies to closed questions receive a status message. If the turn has ended, send a new message with your clarification. Approval requests and blocking tools use the Codex interface.
 
 The `.questions-<bot-id>.json` file stores mappings between questions and Telegram message IDs with permissions set to `0600`. The mappings survive bot restarts and store question metadata only. If a question or answer has an unknown delivery status, check the Codex turn before retrying. After updating Codex, run `npm test` and verify the route in a separate session. Ask for two non-blocking questions and answer the second first to confirm that the first stays open.
 
