@@ -10,9 +10,36 @@ import { promisify } from 'node:util';
 import { WebSocketServer } from 'ws';
 import { handleMessage, inbox, listSessions, parseGroupId, QuestionReplies, queuePrompt, sendText, watch } from './bot.js';
 import { ForumBridge, controlRequest, topicLink, topicTitle } from './forum.js';
+import { ui } from './messages.js';
 
 const lightning = '5312016608254762256';
 const execAsync = promisify(execFile);
+
+test('the configured installation language selects the panel and private chat copy', async () => {
+  const probe = `
+    import { ForumBridge } from './forum.js';
+    import { handleMessage } from './bot.js';
+    const user = { id: 7, language_code: 'de' };
+    const api = async (_, body) => {
+      console.log(JSON.stringify(body.reply_markup.inline_keyboard.flat().map(button => button.text)));
+      return { message_id: 1 };
+    };
+    const bridge = new ForumBridge({ api, owner: 7, group: -1001234567890, tokenId: '99' });
+    await bridge.handle({ chat: { type: 'supergroup', id: bridge.group, is_forum: true }, from: user, text: '/sessions' });
+    await handleMessage({ chat: { type: 'private', id: 7 }, from: user, text: '/status' }, 7, 'my-session', null,
+      text => console.log(text));
+  `;
+  const env = {...process.env};
+  delete env.TELEGRAM_BOT_LANGUAGE;
+  const run = env => execAsync(process.execPath, ['--input-type=module', '-e', probe], {env, cwd: new URL('.', import.meta.url)});
+  const english = (await run(env)).stdout.trim().split('\n');
+  const russian = (await run({...env, TELEGRAM_BOT_LANGUAGE: 'ru'})).stdout.trim().split('\n');
+  assert.deepEqual(JSON.parse(english[0]), ['Active', 'Inactive', 'All', 'New session']);
+  assert.deepEqual(JSON.parse(russian[0]), ['Активные', 'Неактивные', 'Все', 'Новая сессия']);
+  assert.match(english[1], /Connected to Codex session my-session/);
+  assert.match(russian[1], /Подключена сессия Codex my-session/);
+  await assert.rejects(run({...env, TELEGRAM_BOT_LANGUAGE: 'xx'}), /Invalid TELEGRAM_BOT_LANGUAGE/);
+});
 
 test('only the owner in their private chat can submit a prompt', async () => {
   const queued = [], replies = [];
@@ -25,15 +52,15 @@ test('only the owner in their private chat can submit a prompt', async () => {
   await handle({ ...message, chat: { type: 'private', id: 999 } });
   assert.deepEqual(replies, []);
   await handle({ ...message, chat: { type: 'supergroup', id: -100123, is_forum: true }, text: '/whereami', message_thread_id: 44 });
-  assert.equal(replies.pop(), 'TELEGRAM_GROUP_ID=-100123, topic 44');
+  assert.equal(replies.pop(), `TELEGRAM_GROUP_ID=-100123${ui.topicId(44)}`);
   await handle({ ...message, chat: { type: 'supergroup', id: -100123 }, text: '/whereami@OurBot' });
-  assert.equal(replies.pop(), 'TELEGRAM_GROUP_ID=-100123. Enable topics in the group.');
+  assert.equal(replies.pop(), `TELEGRAM_GROUP_ID=-100123${ui.enableTopics}`);
   await handle({ ...message, chat: { type: 'supergroup', id: -100123 }, text: '/whereami@OtherBot' });
   await handle({ ...message, chat: { type: 'supergroup', id: -100123 }, from: undefined, text: '/whereami@OurBot' });
   await handle({ ...message, text: '/status@OtherBot' });
   assert.deepEqual(replies, []);
   await handle({ ...message, text: '/status@OurBot' });
-  assert.match(replies.pop(), /Connected to Codex session/);
+  assert.equal(replies.pop(), ui.connected('thread'));
   await handle({ ...message, text: '/status' });
   await handle(message);
   assert.deepEqual(queued, [prompt]);
@@ -73,7 +100,7 @@ test('subscription forwards commentary and final text of the selected thread', {
     });
   });
   const received = [];
-  await assert.rejects(watch(socket, threadId, () => received.push('ready'), t => received.push(t)), /closed/);
+  await assert.rejects(watch(socket, threadId, () => received.push('ready'), t => received.push(t)), {message: ui.connectionClosed});
   assert.deepEqual(requests, ['initialize', 'initialized', 'thread/resume']);
   assert.deepEqual(received, ['ready', 'Checking', 'Done']);
 });
@@ -159,7 +186,7 @@ test('live async question replies steer the exact turn and item without entering
   assert.equal(queued.length, 1); // The wrong-topic message is an ordinary prompt.
   assert.equal(queued[0], 'B');
   await handle(second);
-  assert.match(replies.at(-1), /no longer active/);
+  assert.equal(replies.at(-1), ui.questionClosed);
   assert.equal(steers.length, 1);
   await handle({...base, message_id: 502, text: 'A', reply_to_message: {message_id: 100}});
   assert.deepEqual(reactions.map(reaction => reaction.message_id), [501, 502]);
@@ -174,7 +201,7 @@ test('live async question replies steer the exact turn and item without entering
   await restored.load();
   assert.equal(restored.items.length, 2);
   await restored.answer(second, thread, steer, text => replies.push(text));
-  assert.match(replies.at(-1), /no longer active/);
+  assert.equal(replies.at(-1), ui.questionClosed);
   assert.equal(steers.length, 2);
 });
 
@@ -224,11 +251,11 @@ test('forum question replies stay in their bound topic and survive a bot restart
   }]);
   await bridge.handle(message);
   assert.equal(steers.length, 1);
-  assert.match(sent.at(-1).text, /no longer active/);
+  assert.equal(sent.at(-1).text, ui.questionClosed);
   await bridge.questions.endTurn(first, 'turn-1');
   await bridge.handle({...message, message_thread_id: 101, reply_to_message: {message_id: 200}});
   assert.equal(steers.length, 1);
-  assert.match(sent.at(-1).text, /no longer active/);
+  assert.equal(sent.at(-1).text, ui.questionClosed);
 });
 
 test('uncertain steer result never falls back to the ordinary queue', async t => {
@@ -249,8 +276,8 @@ test('uncertain steer result never falls back to the ordinary queue', async t =>
   await Promise.all([first, second]);
   await handle();
   assert.deepEqual(queued, []);
-  assert.ok(replies.some(text => /did not confirm/.test(text)));
-  assert.equal(replies.filter(text => /no longer active/.test(text)).length, 2);
+  assert.ok(replies.includes(ui.answerUnconfirmed('timeout')));
+  assert.equal(replies.filter(text => text === ui.questionClosed).length, 2);
 });
 
 test('Telegram chunks preserve emoji at a message boundary', async () => {
@@ -351,7 +378,7 @@ test('the WSL helper switches a live subscription and the old thread stops forwa
     if (id === first) execFileSync(helper, {env: {...process.env, CODEX_THREAD_ID: second}});
   }
   assert.throws(() => execFileSync(helper, {env: {...process.env, CODEX_THREAD_ID: ''}, stdio: 'pipe'}));
-  await assert.rejects(watch(socket, first, ready, text => received.push(text), target), /closed/);
+  await assert.rejects(watch(socket, first, ready, text => received.push(text), target), {message: ui.connectionClosed});
   assert.deepEqual(selected, [first, second]);
   assert.deepEqual(released, [first]);
   assert.deepEqual(received, [second]);
@@ -426,7 +453,7 @@ test('forum control keeps two sessions isolated through concurrent attach, resta
   assert.equal(a, again);
   assert.equal(calls.filter(x => x === 'createForumTopic').length, 2);
   assert.equal(bridge.entries[first].title, 'Session 1');
-  for (const name of ['use-this-session', 'bot.js', 'forum.js', 'package.json'])
+  for (const name of ['use-this-session', 'bot.js', 'forum.js', 'messages.js', 'package.json'])
     await copyFile(new URL(`./${name}`, import.meta.url), join(dir, name));
   await symlink(new URL('./node_modules', import.meta.url).pathname, join(dir, 'node_modules'), 'dir');
   const helperEnv = {...process.env, TELEGRAM_GROUP_ID: String(group), CODEX_THREAD_ID: first};
@@ -444,15 +471,15 @@ test('forum control keeps two sessions isolated through concurrent attach, resta
   })));
   assert.deepEqual(sent, []);
   await bridge.handle({chat: {id: group, type: 'supergroup'}, from: {id: 7}, text: '/whereami@OurBot'});
-  assert.equal(sent.pop().text, `TELEGRAM_GROUP_ID=${group}. Enable topics in the group.`);
+  assert.equal(sent.pop().text, `TELEGRAM_GROUP_ID=${group}${ui.enableTopics}`);
   await bridge.handle({chat: {id: group, type: 'supergroup'}, from: {id: 7}, text: '/whereami@OtherBot'});
   assert.equal(sent.length, 0);
   await bridge.close();
   failResume = true;
   bridge = new ForumBridge(options);
   await bridge.start();
-  assert.match(bridge.description(first), /offline/);
-  assert.match(bridge.description(second), /open/);
+  assert.ok((bridge.description(first)).includes(ui.topicState.offline));
+  assert.ok((bridge.description(second)).includes(ui.topicState.open));
   failResume = false;
   assert.equal(await controlRequest('attach', first, undefined, false, bridge.controlPath), a);
   assert.equal(calls.filter(x => x === 'createForumTopic').length, 2);
@@ -460,13 +487,13 @@ test('forum control keeps two sessions isolated through concurrent attach, resta
   for (const ws of wss.clients) for (const threadId of [first, second])
     ws.send(JSON.stringify({method: 'item/completed', params: {threadId, item: {type: 'agentMessage', text: `new ${threadId}`}}}));
   await new Promise(resolve => setTimeout(resolve, 30));
-  assert.match(bridge.description(first), /offline/);
+  assert.ok((bridge.description(first)).includes(ui.topicState.offline));
   assert.ok(sent.some(x => x.text === `new ${second}` && x.message_thread_id === 102));
   failTopic101 = false;
-  assert.match(await bridge.action('status', first), /open/);
+  assert.ok((await bridge.action('status', first)).includes(ui.topicState.open));
   const localClose = await execAsync(join(dir, 'use-this-session'), ['close'], {env: helperEnv});
-  assert.match(localClose.stdout, /closed/);
-  assert.match(await bridge.attach(first), /closed/);
+  assert.ok((localClose.stdout).includes(ui.topicState.closed));
+  assert.ok((await bridge.attach(first)).includes(ui.topicState.closed));
   assert.equal(calls.filter(x => x === 'createForumTopic').length, 2);
   const before = sent.length;
   for (const ws of wss.clients) for (const threadId of [first, second])
@@ -474,19 +501,19 @@ test('forum control keeps two sessions isolated through concurrent attach, resta
   await new Promise(resolve => setTimeout(resolve, 30));
   assert.equal(sent.filter(x => x.text === first).length, 0);
   assert.ok(sent.slice(before).some(x => x.text === second && x.message_thread_id === 102));
-  assert.match(await bridge.action('reopen', first), /open/);
+  assert.ok((await bridge.action('reopen', first)).includes(ui.topicState.open));
   const serviceMessage = {chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: 7}, message_thread_id: 101};
   await bridge.handle({...serviceMessage, forum_topic_closed: {}});
-  assert.match(bridge.description(first), /closed/);
+  assert.ok((bridge.description(first)).includes(ui.topicState.closed));
   await bridge.handle({...serviceMessage, forum_topic_reopened: {}});
-  assert.match(bridge.description(first), /open/);
+  assert.ok((bridge.description(first)).includes(ui.topicState.open));
   const messagesBeforeClose = sent.length;
   await bridge.handle({...serviceMessage, text: '/close@OtherBot'});
-  assert.match(bridge.description(first), /open/);
+  assert.ok((bridge.description(first)).includes(ui.topicState.open));
   await bridge.handle({...serviceMessage, text: '/close@OurBot'});
-  assert.match(bridge.description(first), /closed/);
+  assert.ok((bridge.description(first)).includes(ui.topicState.closed));
   assert.equal(sent.length, messagesBeforeClose);
-  assert.match(await bridge.action('reopen', first), /open/);
+  assert.ok((await bridge.action('reopen', first)).includes(ui.topicState.open));
   await assert.rejects(bridge.action('delete', first), /--confirm/);
   const messagesBeforeDelete = sent.length;
   await bridge.handle({chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: 7}, message_thread_id: 101, text: '/delete@OtherBot confirm'});
@@ -570,7 +597,7 @@ test('forum inbox accepts callbacks and records their offset before handling', a
   assert.deepEqual(handled, [callback]);
   assert.deepEqual(calls[0].allowed_updates, ['message', 'callback_query']);
   assert.equal(calls[1].offset, 41);
-  assert.match(sent[0].text, /Не удалось|Нет доступных/);
+  assert.equal(sent[0].text, ui.actionFailed);
 });
 
 test('forum panel lists account sessions, validates buttons and reuses or reopens topics', { timeout: 10000 }, async t => {
@@ -632,29 +659,29 @@ test('forum panel lists account sessions, validates buttons and reuses or reopen
   const click = (message, data, from = owner, chat = general.chat, messageId = message.message_id) =>
     bridge.handle({ id: `callback-${calls.length}`, data, from: { id: from },
       message: { chat, message_id: messageId } });
-  await click(sent[0], button(sent[0], 'Все'), 8);
-  assert.match(calls.at(-1).body.text, /устарела/);
+  await click(sent[0], button(sent[0], ui.all), 8);
+  assert.equal(calls.at(-1).body.text, ui.expiredButton);
   assert.equal(sent.length, 1);
-  await click(sent[0], button(sent[0], 'Все'), owner, { ...general.chat, id: group + 1 });
-  await click(sent[0], button(sent[0], 'Все'), owner, general.chat, 999);
+  await click(sent[0], button(sent[0], ui.all), owner, { ...general.chat, id: group + 1 });
+  await click(sent[0], button(sent[0], ui.all), owner, general.chat, 999);
   assert.equal(sent.length, 1);
   await click(sent[0], 'panel:999');
-  assert.match(calls.at(-1).body.text, /устарела/);
+  assert.equal(calls.at(-1).body.text, ui.expiredButton);
   await click(sent[0], 'panel:00');
-  assert.match(calls.at(-1).body.text, /устарела/);
+  assert.equal(calls.at(-1).body.text, ui.expiredButton);
   assert.equal(rpc.some(request => request.method === 'thread/resume'), false);
-  await click(sent[0], button(sent[0], 'Все'));
+  await click(sent[0], button(sent[0], ui.all));
   const listMessage = sent.at(-1);
-  assert.match(listMessage.reply_markup.inline_keyboard[1][0].text, /ждёт ответа.*Session 1.*project-1/);
-  assert.match(listMessage.reply_markup.inline_keyboard[5][0].text, /ошибка.*Session 5/);
-  await click(listMessage, button(listMessage, 'Дальше'));
+  assert.equal(listMessage.reply_markup.inline_keyboard[1][0].text, `${ui.waitingInput} Session 1 · project-1`);
+  assert.ok(listMessage.reply_markup.inline_keyboard[5][0].text.startsWith(`${ui.systemError} Session 5`));
+  await click(listMessage, button(listMessage, ui.next));
   assert.match(sent.at(-1).text, /2\/2/);
   assert.match(sent.at(-1).reply_markup.inline_keyboard[1][0].text, /Session 6/);
-  await click(sent[0], button(sent[0], 'Активные'));
-  assert.match(sent.at(-1).text, /активные/);
+  await click(sent[0], button(sent[0], ui.active));
+  assert.ok(sent.at(-1).text.includes(ui.active));
   assert.equal(sent.at(-1).reply_markup.inline_keyboard.flat().some(item => item.text.includes('Session 5')), false);
-  await click(sent[0], button(sent[0], 'Неактивные'));
-  assert.match(sent.at(-1).text, /неактивные/);
+  await click(sent[0], button(sent[0], ui.inactive));
+  assert.ok(sent.at(-1).text.includes(ui.inactive));
   assert.equal(sent.at(-1).reply_markup.inline_keyboard.flat().some(item => item.text.includes('Session 1')), false);
   await bridge.handle({ ...general, text: 'покажи сессии', message_thread_id: 777,
     reply_to_message: { message_id: 1 } });
@@ -663,7 +690,7 @@ test('forum panel lists account sessions, validates buttons and reuses or reopen
   assert.equal(sent.at(-1).reply_markup.inline_keyboard.flat().length, 4);
   available = false;
   await click(listMessage, button(listMessage, 'Session 1'));
-  assert.match(sent.at(-1).text, /больше недоступна/);
+  assert.equal(sent.at(-1).text, ui.sessionRemoved);
   assert.equal(calls.filter(call => call.method === 'createForumTopic').length, 0);
   available = true;
   await click(listMessage, button(listMessage, 'Session 1'));
@@ -674,13 +701,13 @@ test('forum panel lists account sessions, validates buttons and reuses or reopen
   await bridge.action('close', ids[0]);
   await click(listMessage, button(listMessage, 'Session 1'));
   const confirmation = sent.at(-1);
-  assert.match(confirmation.text, /Открыть снова/);
+  assert.equal(confirmation.text, ui.reopenQuestion(bridge.entries[ids[0]].title));
   assert.equal(calls.filter(call => call.method === 'reopenForumTopic').length, 0);
-  await click(confirmation, button(confirmation, 'Открыть тему снова'));
+  await click(confirmation, button(confirmation, ui.reopenTopic));
   assert.equal(calls.filter(call => call.method === 'reopenForumTopic').length, 1);
   assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].url, topicLink(group, 101));
-  await click(sent[0], button(sent[0], 'Новая сессия'));
-  assert.match(sent.at(-1).text, /Нет доступных папок/);
+  await click(sent[0], button(sent[0], ui.newSession));
+  assert.equal(sent.at(-1).text, ui.noProjects);
 });
 
 test('new forum session survives repeated buttons, queues its first prompt, and tracks activity', {timeout: 10000}, async t => {
@@ -765,7 +792,7 @@ test('new forum session survives repeated buttons, queues its first prompt, and 
   assert.deepEqual(calls.find(x => x.method === 'createForumTopic').body, {chat_id: group, name: 'Codex · default'});
   assert.equal(bridge.creation.thread, thread);
   const retryPanel = sent.at(-1);
-  assert.match(retryPanel.text, /Повтори привязку/);
+  assert.equal(retryPanel.text, ui.retryBinding(thread, project));
   await click(retryPanel, 'panel:0');
   assert.equal(calls.filter(x => x.method === 'createForumTopic').length, 2);
   assert.equal(rpc.filter(x => x.method === 'thread/name/set').length, 1);
@@ -799,7 +826,7 @@ test('new forum session survives repeated buttons, queues its first prompt, and 
     params: {threadId: thread, status: {type: 'systemError'}}}));
   await new Promise(resolve => setTimeout(resolve, 20));
   await bridge.handle({...general, message_thread_id: 303, text: '/status'});
-  assert.match(sent.at(-1).text, /статус недостоверен/);
+  assert.ok(sent.at(-1).text.includes(ui.unreliable));
   await bridge.handle({...general, message_thread_id: 303, forum_topic_edited: {name: 'My project'}});
   await new Promise(resolve => setTimeout(resolve, 350));
   assert.equal(bridge.entries[thread].title, 'My project');
@@ -812,9 +839,9 @@ test('new forum session survives repeated buttons, queues its first prompt, and 
   assert.ok(calls.filter(x => x.method === 'editForumTopic').every(x => !Object.hasOwn(x.body, 'name')));
   for (const ws of wss.clients) ws.terminate();
   await new Promise(resolve => setTimeout(resolve, 30));
-  assert.match(bridge.description(thread), /offline; статус устарел/);
+  assert.ok(bridge.description(thread).includes(`${ui.topicState.offline}; ${ui.stale}`));
   await new Promise(resolve => setTimeout(resolve, 5200));
-  assert.match(bridge.description(thread), /open; ⚪/);
+  assert.ok(bridge.description(thread).includes(`${ui.topicState.open}; ${ui.idle}`));
 });
 
 test('definite start refusal clears reservation, ambiguous start survives restart', {timeout: 5000}, async t => {
@@ -854,14 +881,14 @@ test('definite start refusal clears reservation, ambiguous start survives restar
   await assert.rejects(bridge.createSession(project, action), /start refused/);
   assert.equal(bridge.creation, null);
   assert.equal(action.operation.project, null);
-  await assert.rejects(bridge.createSession(project, action), /closed/);
+  await assert.rejects(bridge.createSession(project, action), {message: ui.connectionClosed});
   assert.equal(bridge.creation.state, 'starting');
   await bridge.close();
   bridge = new ForumBridge(options);
   await bridge.start();
   assert.equal(bridge.creation.state, 'starting');
   await bridge.newSession();
-  assert.match(sent.at(-1).body.text, /заблокировано/);
+  assert.equal(sent.at(-1).body.text, ui.unconfirmedStart);
   assert.equal(starts, 2);
 });
 

@@ -1,3 +1,4 @@
+import { ui } from './messages.js';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { on, once } from 'node:events';
@@ -23,13 +24,13 @@ function telegram(token) {
           signal: AbortSignal.timeout(45000),
         });
       } catch {
-        if (noRetry) throw new Error(`Telegram ${method}: no response received`);
+        if (noRetry) throw new Error(ui.noResponse(method));
         console.error('Could not reach Telegram. Retrying in 5 seconds.');
         await sleep(5000);
         continue;
       }
       if (response.status >= 500) {
-        if (noRetry) throw new Error(`Telegram ${method}: HTTP ${response.status}, outcome unknown`);
+        if (noRetry) throw new Error(ui.unknownHttp(method, response.status));
         await sleep(5000);
         continue;
       }
@@ -111,7 +112,7 @@ export class QuestionReplies {
           .filter(option => typeof option === 'string') : [];
         const width = Math.floor((3900 - Math.min(question.title.length, 512) - labels.length * 5) / (labels.length || 1));
         const options = labels.map((option, i) => `${i + 1}. ${option.length > width ? option.slice(0, width - 1) + '…' : option}`);
-        const text = [`Codex question: ${question.title.slice(0, 512)}`, ...options, 'Reply to this message to answer the question.'].join('\n');
+        const text = [ui.question(question.title.slice(0, 512)), ...options, ui.replyHint].join('\n');
         const sent = await this.api('sendMessage', {
           chat_id: chat, text, ...(topic ? { message_thread_id: topic } : {}),
         });
@@ -151,11 +152,11 @@ export class QuestionReplies {
       saved.topic === (message.message_thread_id || null) && saved.messageId === id);
     if (!item) return false;
     if (item.thread !== thread || item.state !== 'pending' || !steer) {
-      await reply('This question is no longer active.');
+      await reply(ui.questionClosed);
       return true;
     }
     if (!message.text?.trim()) {
-      await reply('Reply with a text answer.');
+      await reply(ui.textAnswer);
       return true;
     }
     const claimed = await this.serial(async () => {
@@ -165,7 +166,7 @@ export class QuestionReplies {
       return true;
     });
     if (!claimed) {
-      await reply('This question is no longer active.');
+      await reply(ui.questionClosed);
       return true;
     }
     const envelope = `<send_user_message_question_reply>\n${JSON.stringify([{
@@ -175,7 +176,7 @@ export class QuestionReplies {
       await steer(thread, item.turn, envelope);
       await acknowledgeMessage(this.api, message);
     } catch (err) {
-      await reply(`Codex did not confirm your answer: ${err.message}. Check the current turn before retrying.`);
+      await reply(ui.answerUnconfirmed(err.message));
     } finally {
       await this.serial(async () => { item.state = 'stale'; await this.save(); });
     }
@@ -200,7 +201,7 @@ export async function watch(socketPath, defaultThread, ready, deliver, selection
     const id = nextId++;
     const timer = setTimeout(() => {
       pending.delete(id);
-      reject(new Error('Codex did not confirm the answer. Check the current turn before retrying.'));
+      reject(new Error(ui.steerTimeout));
     }, 30000);
     pending.set(id, { resolve, reject, timer });
     try {
@@ -294,15 +295,15 @@ export async function watch(socketPath, defaultThread, ready, deliver, selection
             !['hide', 'block'].includes(item.moderation?.display?.mode)) {
           await deliver(item.text);
         } else if (msg.method === 'turn/completed' && turn?.status === 'failed') {
-          await deliver('The Codex turn failed. Check the local terminal for details.');
+          await deliver(ui.turnFailed);
         }
       }
     }
-    throw new Error('Connection to Codex closed');
+    throw new Error(ui.connectionClosed);
   } finally {
     for (const request of pending.values()) {
       clearTimeout(request.timer);
-      request.reject(new Error('Connection to Codex closed'));
+      request.reject(new Error(ui.connectionClosed));
     }
     clearTimeout(timer);
     if (selectionFile) unwatchFile(selectionFile, selectionChanged);
@@ -368,7 +369,7 @@ export async function withCodex(socketPath, run) {
     else request.resolve(message.result);
   });
   ws.on('close', () => {
-    for (const request of pending.values()) request.reject(new Error('Connection to Codex closed'));
+    for (const request of pending.values()) request.reject(new Error(ui.connectionClosed));
     pending.clear();
   });
   ws.on('error', err => {
@@ -376,7 +377,7 @@ export async function withCodex(socketPath, run) {
     pending.clear();
   });
   const rpc = (method, params) => new Promise((resolve, reject) => {
-    if (ws.readyState !== WebSocket.OPEN) { reject(new Error('Connection to Codex closed')); return; }
+    if (ws.readyState !== WebSocket.OPEN) { reject(new Error(ui.connectionClosed)); return; }
     const id = nextId++;
     pending.set(id, { resolve, reject });
     try { ws.send(JSON.stringify({ id, method, params })); }
@@ -390,7 +391,7 @@ export async function withCodex(socketPath, run) {
     return await run(rpc);
   } finally {
     clearTimeout(timeout);
-    for (const request of pending.values()) request.reject(new Error('Connection to Codex closed'));
+    for (const request of pending.values()) request.reject(new Error(ui.connectionClosed));
     ws.terminate();
   }
 }
@@ -423,7 +424,7 @@ export async function handleMessage(message, owner, thread, enqueue, reply, botU
   if (text === null) return;
   if (message?.chat?.type === 'supergroup' &&
       message.from?.id === owner && !message.from?.is_bot && text === '/whereami') {
-    await reply(`TELEGRAM_GROUP_ID=${message.chat.id}${message.chat.is_forum ? message.message_thread_id ? `, topic ${message.message_thread_id}` : '' : '. Enable topics in the group.'}`, message);
+    await reply(`TELEGRAM_GROUP_ID=${message.chat.id}${message.chat.is_forum ? message.message_thread_id ? ui.topicId(message.message_thread_id) : '' : ui.enableTopics}`, message);
     return;
   }
   if (message?.chat?.type !== 'private' || message.from?.is_bot ||
@@ -434,13 +435,13 @@ export async function handleMessage(message, owner, thread, enqueue, reply, botU
     return;
   }
   if (text === '/start' || text === '/status') {
-    await reply(`Connected to Codex session Codex ${thread}. Send a task as a regular message.`);
+    await reply(ui.connected(thread));
     return;
   }
   try {
     await enqueue(text);
   } catch {
-    await reply('Could not confirm submission. Check the queue in the terminal before retrying.');
+    await reply(ui.queueFailed);
     return;
   }
 }

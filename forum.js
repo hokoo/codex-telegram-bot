@@ -1,3 +1,4 @@
+import { ui } from './messages.js';
 import { createConnection, createServer } from 'node:net';
 import { lstat, stat, chmod, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
@@ -14,9 +15,9 @@ const general = (message, entries = {}) => message.message_thread_id == null || 
     (message.is_topic_message === false || !Object.values(entries).some(entry => entry.topicId === message.message_thread_id)));
 const sessionStatus = thread => {
   const status = thread.status;
-  if (status?.type === 'active') return status.activeFlags?.includes('waitingOnApproval') ? '⏳ ждёт подтверждения' :
-    status.activeFlags?.includes('waitingOnUserInput') ? '⏳ ждёт ответа' : '🟢 работает';
-  return { idle: '⚪ бездействует', notLoaded: '⚪ не загружена', systemError: '🔴 ошибка' }[status?.type] || '🔴 статус неизвестен';
+  if (status?.type === 'active') return status.activeFlags?.includes('waitingOnApproval') ? ui.waitingApproval :
+    status.activeFlags?.includes('waitingOnUserInput') ? ui.waitingInput : ui.running;
+  return { idle: ui.idle, notLoaded: ui.notLoaded, systemError: ui.systemError }[status?.type] || ui.unknown;
 };
 const sessionLabel = thread => {
   const name = typeof thread.name === 'string' && thread.name.trim() ? thread.name.trim() : `Codex ${thread.id.slice(0, 8)}`;
@@ -219,11 +220,13 @@ export class ForumBridge {
 
   description(thread) {
     const entry = this.entries[thread];
-    if (!entry) throw new Error('This session has no linked topic. Run use-this-session from the session first.');
-    if (entry.state === 'creating') throw new Error(`Topic creation for ${thread} is unconfirmed. Check Telegram. If the topic exists, run use-this-session recover <TOPIC_ID> --confirm from this session. Otherwise, stop the bot and remove the creating entry from ${this.file} before restarting.`);
+    if (!entry) throw new Error(ui.noLinkedTopic);
+    if (entry.state === 'creating') throw new Error(ui.unconfirmedTopic(thread, this.file));
     const watcher = this.watchers.get(thread);
-    const activity = watcher?.status ? activityIcon(watcher.status) !== null ? sessionStatus({ status: watcher.status }) : 'статус недостоверен' : 'статус устарел';
-    return `${topicLink(this.group, entry.topicId)} (${entry.state === 'open' ? watcher ? `open; ${activity}` : 'offline; статус устарел' : entry.state === 'closed' ? 'closed' : entry.state})`;
+    const activity = watcher?.status ? activityIcon(watcher.status) !== null ? sessionStatus({ status: watcher.status }) : ui.unreliable : ui.stale;
+    const state = entry.state === 'open' && !watcher ? 'offline' : entry.state;
+    const description = entry.state === 'open' ? `${ui.topicState[state]}; ${activity}` : ui.topicState[state];
+    return `${topicLink(this.group, entry.topicId)} (${description})`;
   }
 
   async ensureWatch(thread) {
@@ -234,7 +237,7 @@ export class ForumBridge {
 
   async attach(thread) {
     return this.serial(async () => {
-      if (!uuid.test(thread)) throw new Error('Invalid session UUID');
+      if (!uuid.test(thread)) throw new Error(ui.invalidUuid);
       if (this.entries[thread]) { await this.ensureWatch(thread); return this.description(thread); }
       let metadata;
       try { metadata = await this.watchThread(thread); }
@@ -249,11 +252,11 @@ export class ForumBridge {
       catch (err) {
         this.stopWatch(thread);
         if (err.definitive) { delete this.entries[thread]; await this.save(); }
-        throw new Error(`${err.message}. ${err.definitive ? 'Check the bot permissions and try again.' : 'Topic creation status is unknown. Check Telegram before attaching again. Use recover if the topic exists.'}`);
+        throw new Error(`${err.message}. ${err.definitive ? ui.permissions : ui.unknownTopic}`);
       }
       if (!topicId(topic?.message_thread_id)) {
         this.stopWatch(thread);
-        throw new Error('Telegram did not return a topic ID. Check the group and use recover if the topic exists.');
+        throw new Error(ui.noTopicId);
       }
       this.entries[thread] = { state: 'open', title, topicId: topic.message_thread_id,
         iconId: iconId ?? '' };
@@ -267,12 +270,12 @@ export class ForumBridge {
 
   async action(action, thread, arg, confirm) {
     return this.serial(async () => {
-      if (!uuid.test(thread)) throw new Error('Invalid session UUID');
+      if (!uuid.test(thread)) throw new Error(ui.invalidUuid);
       if (action === 'recover') {
         const id = Number(arg);
-        if (!confirm || !topicId(id)) throw new Error('To recover a topic, specify its ID and --confirm');
-        if (this.entries[thread]?.state !== 'creating') throw new Error('Recovery requires a topic in the creating state');
-        if (Object.values(this.entries).some(e => e.topicId === id)) throw new Error('This topic is already linked to another session');
+        if (!confirm || !topicId(id)) throw new Error(ui.confirmRecovery);
+        if (this.entries[thread]?.state !== 'creating') throw new Error(ui.cannotRecover);
+        if (Object.values(this.entries).some(e => e.topicId === id)) throw new Error(ui.alreadyLinked);
         this.entries[thread] = { ...this.entries[thread], state: 'open', topicId: id };
         if (this.creation?.thread === thread) {
           this.creation = null;
@@ -286,12 +289,12 @@ export class ForumBridge {
       if (!entry) return this.description(thread);
       if (entry.state === 'creating') return this.description(thread);
       if (action === 'status') { await this.ensureWatch(thread); return this.description(thread); }
-      if (action === 'delete' && !confirm) throw new Error('Deleting the topic permanently removes its messages from Telegram. To confirm, use --confirm in the terminal or /delete confirm in Telegram. Your Codex session remains available.');
+      if (action === 'delete' && !confirm) throw new Error(ui.confirmDeletion);
       const target = action === 'close' ? 'closed' : action === 'reopen' ? 'open' : action === 'delete' ? 'deleted' : null;
-      if (!target) throw new Error('Available actions: attach, status, close, reopen, delete --confirm, recover <ID> --confirm');
+      if (!target) throw new Error(ui.actions);
       if (entry.state === target) return this.description(thread);
       if (action === 'close' && entry.state !== 'open' || action === 'reopen' && !['closed', 'closing', 'reopening'].includes(entry.state) || action === 'delete' && entry.state === 'deleting')
-        throw new Error(`The topic is currently in the ${entry.state} state. Check it in Telegram.`);
+        throw new Error(ui.checkState(ui.topicState[entry.state]));
       const previous = entry.state;
       entry.state = { close: 'closing', reopen: 'reopening', delete: 'deleting' }[action];
       await this.save();
@@ -301,14 +304,14 @@ export class ForumBridge {
           { chat_id: this.group, message_thread_id: entry.topicId }, { noRetry: true });
       } catch (err) {
         if (err.definitive) { entry.state = previous; await this.save(); if (previous === 'open') await this.ensureWatch(thread); }
-        throw new Error(`${err.message}. ${err.definitive ? 'Check the bot permissions and topic status.' : 'The outcome is unknown. Check the topic in Telegram before trying again.'}`);
+        throw new Error(`${err.message}. ${err.definitive ? ui.checkPermissions : ui.unknownOutcome}`);
       }
       if (action !== 'reopen') await this.questions.endThread(thread);
       if (action === 'delete') delete this.entries[thread];
       else entry.state = target;
       await this.save();
       if (action === 'reopen') await this.ensureWatch(thread);
-      return action === 'delete' ? 'Topic deleted. Your local Codex session is still available.' : this.description(thread);
+      return action === 'delete' ? ui.deleted : this.description(thread);
     });
   }
 
@@ -329,7 +332,7 @@ export class ForumBridge {
     if (this.creation) return this.creationNotice();
     if (this.projectOperation !== operation) return this.newSession();
     if (!picker) return sendText(this.api, this.group,
-      'Нет доступных папок проектов. Укажи TELEGRAM_DEFAULT_PROJECT_DIR в .env или открой проект в Codex.');
+      ui.noProjects);
     await this.sendPanel(picker.text, picker.rows, picker.offered);
   }
 
@@ -345,7 +348,7 @@ export class ForumBridge {
     }
     if (!available.length) return null;
     return {
-      text: 'Новая сессия. Выбери папку проекта:\n' + available.map((path, i) => `${i + 1}. ${path.length > 220 ? `…${path.slice(-219)}` : path}`).join('\n'),
+      text: ui.pickProject + '\n' + available.map((path, i) => `${i + 1}. ${path.length > 220 ? `…${path.slice(-219)}` : path}`).join('\n'),
       rows: available.map((project, i) => [{ text: `${i + 1}. ${basename(project) || project}`.slice(0, 64), callback_data: `panel:${i}` }]),
       offered: available.map(project => ({ type: 'project', project, operation })),
     };
@@ -353,11 +356,11 @@ export class ForumBridge {
 
   async creationNotice() {
     const pending = this.creation;
-    if (!pending) return sendText(this.api, this.group, 'Незавершённой новой сессии нет. Открой /sessions снова.');
+    if (!pending) return sendText(this.api, this.group, ui.noPending);
     if (pending.state === 'starting') return sendText(this.api, this.group,
-      'Запуск сессии не подтверждён. Повторное создание заблокировано, чтобы не получить дубль. Проверь Codex и реестр перед восстановлением.');
-    await this.sendPanel(`Сессия ${pending.thread} закреплена за ${pending.project}. Повтори привязку этой же сессии. Если тема уже создана, открой её и отправь /recover ${pending.thread}.`,
-      [[{ text: 'Повторить привязку', callback_data: 'panel:0' }]], [{ type: 'retry', id: pending.thread }]);
+      ui.unconfirmedStart);
+    await this.sendPanel(ui.retryBinding(pending.thread, pending.project),
+      [[{ text: ui.retryLink, callback_data: 'panel:0' }]], [{ type: 'retry', id: pending.thread }]);
   }
 
   async createSession(project, action) {
@@ -368,8 +371,8 @@ export class ForumBridge {
       if (this.creation) return false;
       const sessions = await listSessions(this.socketPath);
       const fromAccount = sessions.some(thread => thread.cwd === project);
-      if (!fromAccount && project !== this.defaultProjectDir) throw new Error('Папка больше недоступна в текущем аккаунте.');
-      if (!isAbsolute(project) || !(await stat(project)).isDirectory()) throw new Error('Папка проекта недоступна.');
+      if (!fromAccount && project !== this.defaultProjectDir) throw new Error(ui.projectRemoved);
+      if (!isAbsolute(project) || !(await stat(project)).isDirectory()) throw new Error(ui.projectMissing);
       action.operation.project = project;
       this.creation = { state: 'starting', project };
       await this.save();
@@ -378,7 +381,7 @@ export class ForumBridge {
         await withCodex(this.socketPath, async rpc => {
           dispatched = true;
           const started = await rpc('thread/start', { cwd: project, ephemeral: false });
-          if (!uuid.test(started?.thread?.id)) throw new Error('Codex не подтвердил UUID новой сессии.');
+          if (!uuid.test(started?.thread?.id)) throw new Error(ui.missingUuid);
           this.creation = { state: 'binding', project, thread: started.thread.id, named: false };
           await this.save();
           action.operation.thread = started.thread.id;
@@ -434,13 +437,13 @@ export class ForumBridge {
   async sendCreatedLink(thread, result = this.description(thread)) {
     const entry = this.entries[thread];
     if (entry?.state !== 'open') return this.creationNotice();
-    await this.api('sendMessage', { chat_id: this.group, text: `Сессия: ${result}`,
-      reply_markup: { inline_keyboard: [[{ text: 'Открыть тему', url: topicLink(this.group, entry.topicId) }]] } });
+    await this.api('sendMessage', { chat_id: this.group, text: ui.sessionLink(result),
+      reply_markup: { inline_keyboard: [[{ text: ui.openTopic, url: topicLink(this.group, entry.topicId) }]] } });
   }
 
   async offerReopen(id, entry) {
-    await this.sendPanel(`Тема закрыта: ${entry.title || `Codex ${id.slice(0, 8)}`}. Открыть снова?`,
-      [[{ text: 'Открыть тему снова', callback_data: 'panel:0' }]], [{ type: 'reopen', id }]);
+    await this.sendPanel(ui.reopenQuestion(entry.title || `Codex ${id.slice(0, 8)}`),
+      [[{ text: ui.reopenTopic, callback_data: 'panel:0' }]], [{ type: 'reopen', id }]);
   }
 
   async panel(filter, page = 0) {
@@ -449,12 +452,12 @@ export class ForumBridge {
       offered.push(action);
       return { text, callback_data: `panel:${offered.length - 1}` };
     };
-    const rows = [[button('Активные', { type: 'list', filter: 'active', page: 0 }),
-      button('Неактивные', { type: 'list', filter: 'inactive', page: 0 }),
-      button('Все', { type: 'list', filter: 'all', page: 0 })]];
+    const rows = [[button(ui.active, { type: 'list', filter: 'active', page: 0 }),
+      button(ui.inactive, { type: 'list', filter: 'inactive', page: 0 }),
+      button(ui.all, { type: 'list', filter: 'all', page: 0 })]];
     if (!filter) {
-      rows.push([button('Новая сессия', { type: 'new' })]);
-      return this.sendPanel('Сессии Codex. Выбери раздел:', rows, offered);
+      rows.push([button(ui.newSession, { type: 'new' })]);
+      return this.sendPanel(ui.menu, rows, offered);
     }
     const sessions = (await listSessions(this.socketPath)).filter(thread => uuid.test(thread.id) &&
       (filter === 'all' || (filter === 'active' ? thread.status?.type === 'active' :
@@ -464,11 +467,12 @@ export class ForumBridge {
     for (const thread of sessions.slice(page * 5, page * 5 + 5))
       rows.push([button(`${sessionStatus(thread)} ${sessionLabel(thread)}`, { type: 'select', id: thread.id })]);
     const navigation = [];
-    if (page) navigation.push(button('◀ Назад', { type: 'list', filter, page: page - 1 }));
-    if (page + 1 < pageCount) navigation.push(button('Дальше ▶', { type: 'list', filter, page: page + 1 }));
+    if (page) navigation.push(button(ui.previous, { type: 'list', filter, page: page - 1 }));
+    if (page + 1 < pageCount) navigation.push(button(ui.next, { type: 'list', filter, page: page + 1 }));
     if (navigation.length) rows.push(navigation);
-    rows.push([button('Новая сессия', { type: 'new' })]);
-    await this.sendPanel(`Сессии Codex · ${ { active: 'активные', inactive: 'неактивные', all: 'все' }[filter] } · ${page + 1}/${pageCount}\n${sessions.length ? 'Выбери сессию:' : 'Сессий в этой категории нет.'}`, rows, offered);
+    rows.push([button(ui.newSession, { type: 'new' })]);
+    const header = ui.sessionList(ui[filter], page + 1, pageCount);
+    await this.sendPanel(`${header}\n${sessions.length ? ui.pickSession : ui.emptyList}`, rows, offered);
   }
 
   async handleCallback(callback) {
@@ -479,7 +483,7 @@ export class ForumBridge {
     const index = /^panel:(\d+)$/.exec(callback.data || '');
     const action = index && callback.data === `panel:${Number(index[1])}` && offered?.[Number(index[1])];
     try { await this.api('answerCallbackQuery', {
-      callback_query_id: callback.id, ...(action ? {} : { text: 'Кнопка устарела. Открой /sessions снова.' }),
+      callback_query_id: callback.id, ...(action ? {} : { text: ui.expiredButton }),
     }, { noRetry: true }); }
     catch (err) { console.error(`Could not acknowledge panel button: ${err.message}`); }
     if (!action) return;
@@ -490,17 +494,17 @@ export class ForumBridge {
       if (action.type === 'retry') {
         if (this.creation?.thread === action.id) return await this.finishCreation();
         if (this.entries[action.id]?.state === 'open') return await this.sendCreatedLink(action.id);
-        return sendText(this.api, this.group, 'Кнопка устарела. Открой /sessions снова.');
+        return sendText(this.api, this.group, ui.expiredButton);
       }
       if (!(await listSessions(this.socketPath, [action.id])).some(thread => thread.id === action.id))
-        return await sendText(this.api, this.group, 'Сессия больше недоступна в текущем аккаунте. Открой /sessions снова.');
+        return await sendText(this.api, this.group, ui.sessionRemoved);
       if (action.type === 'select') {
         const entry = this.entries[action.id];
         if (entry?.state === 'closed') {
           await this.offerReopen(action.id, entry);
           return;
         }
-        if (entry && entry.state !== 'open') return await sendText(this.api, this.group, `Тема в состоянии ${entry.state}. Проверь её перед повтором.`);
+        if (entry && entry.state !== 'open') return await sendText(this.api, this.group, ui.checkState(ui.topicState[entry.state]));
       }
       const result = action.type === 'reopen' ? await this.action('reopen', action.id) : await this.attach(action.id);
       const entry = this.entries[action.id];
@@ -508,14 +512,14 @@ export class ForumBridge {
         await this.offerReopen(action.id, entry);
         return;
       }
-      await this.api('sendMessage', { chat_id: this.group, text: `Сессия: ${result}`,
+      await this.api('sendMessage', { chat_id: this.group, text: ui.sessionLink(result),
         ...(entry?.state === 'open' ? { reply_markup: { inline_keyboard: [[{
-          text: 'Открыть тему', url: topicLink(this.group, entry.topicId),
+          text: ui.openTopic, url: topicLink(this.group, entry.topicId),
         }]] } } : {}),
       });
     } catch (err) {
       console.error(`Could not use session panel: ${err.message}`);
-      try { await sendText(this.api, this.group, 'Не удалось выполнить действие. Проверь Codex и состояние темы перед повтором.'); }
+      try { await sendText(this.api, this.group, ui.actionFailed); }
       catch (sendErr) { console.error(`Could not deliver panel error: ${sendErr.message}`); }
     }
   }
@@ -545,13 +549,13 @@ export class ForumBridge {
       try { await sendText(this.api, this.group, value, general(message, this.entries) ? undefined : id); }
       catch (err) { console.error(`Could not deliver a reply to topic ${id || 'General'}: ${err.message}`); }
     };
-    if (text === '/whereami') return reply(`TELEGRAM_GROUP_ID=${this.group}${message.chat.is_forum ? !general(message, this.entries) ? `, topic ${id}` : '' : '. Enable topics in the group.'}`);
+    if (text === '/whereami') return reply(`TELEGRAM_GROUP_ID=${this.group}${message.chat.is_forum ? !general(message, this.entries) ? ui.topicId(id) : '' : ui.enableTopics}`);
     if (!message.chat.is_forum) return;
     const recover = /^\/recover\s+([0-9a-f-]{36})$/i.exec(text || '');
     if (recover && topicId(id) && !general(message, this.entries)) {
       try {
         const result = await this.action('recover', recover[1], id, true);
-        return reply(`Сессия привязана: ${result}`);
+        return reply(ui.sessionLinked(result));
       } catch (err) { return reply(err.message); }
     }
     if (general(message, this.entries)) {
@@ -559,7 +563,7 @@ export class ForumBridge {
       try { await this.panel(); }
       catch (err) {
         console.error(`Could not open session panel: ${err.message}`);
-        try { await sendText(this.api, this.group, 'Не удалось загрузить сессии Codex. Проверь локальный daemon.'); }
+        try { await sendText(this.api, this.group, ui.catalogueFailed); }
         catch (sendErr) { console.error(`Could not deliver panel error: ${sendErr.message}`); }
       }
       return;
@@ -604,9 +608,9 @@ export class ForumBridge {
       catch (err) { return reply(err.message); }
     }
     if (command.startsWith('/')) return;
-    if (this.entries[thread].state !== 'open') return reply('Check the topic status before running /reopen.');
+    if (this.entries[thread].state !== 'open') return reply(ui.checkReopen);
     try { await queueTelegramPrompt(this.api, this.socketPath, thread, message, text); }
-    catch { return reply('Could not confirm submission. Check the queue in the terminal before retrying.'); }
+    catch { return reply(ui.queueFailed); }
   }
 
   async start() {
