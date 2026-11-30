@@ -10,6 +10,7 @@
     "test": "node --test bot.test.js"
   },
   "dependencies": {
+    "markdown-it": "^15.0.3",
     "ws": "^8.23.0"
   }
 }

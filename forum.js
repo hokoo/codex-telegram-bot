@@ -117,7 +117,7 @@ export class ForumBridge {
       resolve(metadata);
     }, text => {
       const entry = this.entries[thread];
-      if (entry?.state === 'open') return sendText(this.api, this.group, text, entry.topicId);
+      if (entry?.state === 'open') return sendText(this.api, this.group, text, entry.topicId, {markdown: true});
     }, undefined, abort.signal, {
       get images() { return destination() ? images : undefined; },
       userMessage: clientId => reactToCodexMessage(this.api, this.tokenId, this.group, clientId),

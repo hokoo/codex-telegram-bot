@@ -1,6 +1,7 @@
 import { ui } from './messages.js';
 import { GeneratedImages, imageForwarder } from './images.js';
 import { collectUpdate, downloadTelegramFile, incomingAudio, incomingImages, transcribeCodexAudio } from './incoming.js';
+import { formatMarkdown } from './markdown.js';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { on, once } from 'node:events';
@@ -87,18 +88,30 @@ export function telegram(token) {
   return api;
 }
 
-export async function sendText(api, owner, text, topicId) {
-  // Telegram measures text after parsing. Plain text and 4000 UTF-16 units
-  // leave room under its limit and keep surrogate pairs intact.
+export async function sendText(api, owner, source, topicId, {markdown = false} = {}) {
+  const {text, entities} = markdown ? formatMarkdown(source) : {text: source, entities: []};
+  const send = async (chunk, start) => {
+    const end = start + chunk.length;
+    const formatting = entities.filter(entity => entity.offset < end && entity.offset + entity.length > start)
+      .map(entity => {
+        const offset = Math.max(entity.offset, start);
+        return {...entity, offset: offset - start, length: Math.min(entity.offset + entity.length, end) - offset};
+      });
+    const body = {chat_id: owner, text: chunk, ...(topicId ? {message_thread_id: topicId} : {})};
+    await api('sendMessage', formatting.length ? {...body, entities: formatting} : body);
+  };
+  // The entities and the chunk boundary use UTF-16 offsets.
   let chunk = '';
+  let start = 0;
   for (const char of text) {
     if (chunk.length + char.length > 4000) {
-      await api('sendMessage', { chat_id: owner, text: chunk, ...(topicId ? { message_thread_id: topicId } : {}) });
+      await send(chunk, start);
+      start += chunk.length;
       chunk = '';
     }
     chunk += char;
   }
-  if (chunk) await api('sendMessage', { chat_id: owner, text: chunk, ...(topicId ? { message_thread_id: topicId } : {}) });
+  if (chunk) await send(chunk, start);
 }
 
 export class QuestionReplies {
@@ -655,7 +668,7 @@ async function main() {
   const { stdout } = await exec('codex', ['app-server', 'daemon', 'version'], { timeout: 10000 });
   const { socketPath } = JSON.parse(stdout);
   if (!socketPath) throw new Error('Run codex app-server daemon start');
-  const deliver = (text) => sendText(api, owner, text);
+  const deliver = (text) => sendText(api, owner, text, undefined, {markdown: true});
   const questions = new QuestionReplies(api, fileURLToPath(new URL(`./.questions-${tokenId}.json`, import.meta.url)), tokenId);
   await questions.load();
   let activeThread;
@@ -681,7 +694,7 @@ async function main() {
     handle: m => {
       const target = activeThread;
       return handleMessage(m, owner, target, text => queueTelegramPrompt(api, socketPath, tokenId, target, m, text),
-        (text, message) => message ? sendText(api, message.chat.id, text, message.message_thread_id) : deliver(text),
+        (text, message) => sendText(api, message?.chat.id ?? owner, text, message?.message_thread_id),
         botUsername, questions, steer);
     }});
   await Promise.race([session, inbox(api, tokenId, receive, undefined, false, images)]);

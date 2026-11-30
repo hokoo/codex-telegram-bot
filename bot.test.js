@@ -246,22 +246,24 @@ test('text, one photo and albums keep their content in the linked topic', async 
   const calls = [];
   const api = async (method, body) => calls.push({method, body});
   const forward = imageForwarder(api, () => ({chat_id: -1001234, message_thread_id: 51}), true);
-  const deliver = text => sendText(api, -1001234, text, 51);
+  const deliver = text => sendText(api, -1001234, text, 51, {markdown: true});
   const reply = (text, turn) => forward(text, [], 'session', turn, dir, deliver);
   const first = '![Первый](<first (1).png>)';
   const second = '![Второй](https://example.org/second.jpg)';
   await reply(first, 'one');
-  await reply(`Это ${first} вариант.`, 'caption');
+  await reply(`Это ${first} **вариант**.`, 'caption');
   await reply(`${first} ${second}`, 'album');
-  await reply(`До: ${first}.\nПосле: ${second}.\nКонец.`, 'mixed');
+  await reply(`До: ${first}.\nПосле: ${second}.\n[Конец](https://example.org/end).`, 'mixed');
   assert.deepEqual(calls.map(call => call.method), ['sendPhoto', 'sendPhoto', 'sendMediaGroup', 'sendMediaGroup']);
   assert.equal(calls[0].body.get('caption'), 'Первый');
   assert.equal(calls[1].body.get('caption'), 'Это Первый вариант.');
+  assert.deepEqual(JSON.parse(calls[1].body.get('caption_entities')), [{type: 'bold', offset: 11, length: 7}]);
   const bare = JSON.parse(calls[2].body.get('media'));
   assert.deepEqual(bare, [{type: 'photo', media: 'attach://image0', caption: 'Первый'},
     {type: 'photo', media: 'https://example.org/second.jpg', caption: 'Второй'}]);
   const mixed = JSON.parse(calls[3].body.get('media'));
   assert.equal(mixed[0].caption, 'До: Первый.\nПосле: Второй.\nКонец.');
+  assert.deepEqual(mixed[0].caption_entities, [{type: 'text_link', offset: 27, length: 5, url: 'https://example.org/end'}]);
   assert.equal(mixed[1].caption, undefined);
   for (const {body} of calls) {
     assert.equal(body.get('chat_id'), '-1001234');
@@ -478,6 +480,30 @@ test('Telegram chunks preserve emoji at a message boundary', async () => {
   await sendText((method, body) => chunks.push(body.text), 123, text);
   assert.deepEqual(chunks.map(s => s.length), [3999, 3]);
   assert.equal(chunks.join(''), text);
+});
+
+test('Codex replies send clickable Markdown links and formatting with UTF-16 offsets', async () => {
+  const calls = [];
+  const api = async (method, body) => { assert.equal(method, 'sendMessage'); calls.push(body); };
+  const source = '👨‍💻 **73 реакции**. [Правила `setMessageReaction`](https://core.telegram.org/bots/api#setmessagereaction)\n\n'
+    + '`код <&>` и [файл](/tmp/file.js:5).';
+  await sendText(api, 123, source, 51, {markdown: true});
+  const [{text, entities, message_thread_id}] = calls;
+  assert.equal(message_thread_id, 51);
+  assert.equal(text, '👨‍💻 73 реакции. Правила setMessageReaction\n\nкод <&> и файл (/tmp/file.js:5).');
+  assert.deepEqual(entities.map(({type, offset, length, url}) => [type, text.slice(offset, offset + length), url]), [
+    ['bold', '73 реакции', undefined],
+    ['text_link', 'Правила setMessageReaction', 'https://core.telegram.org/bots/api#setmessagereaction'],
+    ['code', 'код <&>', undefined],
+  ]);
+
+  calls.length = 0;
+  const bold = 'а'.repeat(3999) + '🙂х';
+  await sendText(api, 123, `**${bold}**`, undefined, {markdown: true});
+  assert.equal(calls.map(call => call.text).join(''), bold);
+  assert.deepEqual(calls.map(call => call.entities), [
+    [{type: 'bold', offset: 0, length: 3999}], [{type: 'bold', offset: 0, length: 3}],
+  ]);
 });
 
 test('forum title does not use the first prompt preview', () => {
@@ -734,7 +760,7 @@ test('forum control keeps two sessions isolated through concurrent attach, resta
   assert.equal(a, again);
   assert.equal(calls.filter(x => x === 'createForumTopic').length, 2);
   assert.equal(bridge.entries[first].title, 'Session 1');
-  for (const name of ['use-this-session', 'bot.js', 'forum.js', 'images.js', 'incoming.js', 'messages.js', 'package.json'])
+  for (const name of ['use-this-session', 'bot.js', 'forum.js', 'images.js', 'incoming.js', 'markdown.js', 'messages.js', 'package.json'])
     await copyFile(new URL(`./${name}`, import.meta.url), join(dir, name));
   await symlink(new URL('./node_modules', import.meta.url).pathname, join(dir, 'node_modules'), 'dir');
   const helperEnv = {...process.env, TELEGRAM_GROUP_ID: String(group), CODEX_THREAD_ID: first};

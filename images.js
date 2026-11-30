@@ -4,6 +4,7 @@ import { mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { ui } from './messages.js';
+import { formatMarkdown } from './markdown.js';
 
 const photoLimit = 10 * 1024 * 1024;
 const fileLimit = 50 * 1024 * 1024;
@@ -128,9 +129,12 @@ function upload(api, target, batch, caption) {
   for (const [key, value] of Object.entries(target)) body.set(key, String(value));
   const media = batch.map(({type, media, alt}, index) => {
     const key = batch.length === 1 ? type : 'image' + index;
-    const label = caption ? (index === 0 ? caption : '') : alt;
+    const label = caption ? (index === 0 ? caption.text : '') : alt;
     const entry = {type, media};
-    if (label && label.length <= 1024) entry.caption = label;
+    if (label && label.length <= 1024) {
+      entry.caption = label;
+      if (index === 0 && caption?.entities.length) entry.caption_entities = caption.entities;
+    }
     if (media instanceof File) {
       body.set(key, media);
       entry.media = 'attach://' + key;
@@ -142,6 +146,7 @@ function upload(api, target, batch, caption) {
   else {
     method = media[0].type === 'photo' ? 'sendPhoto' : 'sendDocument';
     if (media[0].caption) body.set('caption', media[0].caption);
+    if (media[0].caption_entities) body.set('caption_entities', JSON.stringify(media[0].caption_entities));
   }
   return api(method, body, {noRetry: true});
 }
@@ -157,7 +162,7 @@ async function sendBatch(api, destination, batch, caption, deliver) {
     if (error.definitive && /PHOTO_INVALID_DIMENSIONS|IMAGE_PROCESS_FAILED|failed to send message #|wrong (?:file|type)|failed to get HTTP URL/i.test(error.message)) {
       if (batch.length > 1) {
         for (const [index, item] of batch.entries())
-          await sendBatch(api, destination, [item], index === 0 ? caption : '', deliver);
+          await sendBatch(api, destination, [item], index === 0 ? caption : undefined, deliver);
         return;
       }
       const [item] = batch;
@@ -165,7 +170,7 @@ async function sendBatch(api, destination, batch, caption, deliver) {
         return sendBatch(api, destination, [{...item, type: 'document'}], caption, deliver);
     }
     console.error(`Could not forward Codex media: ${error.message}`);
-    if (destination()) await deliver([caption, ui.imageUnavailable].filter(Boolean).join('\n'));
+    if (destination()) await deliver([caption?.source, ui.imageUnavailable].filter(Boolean).join('\n'));
   }
 }
 
@@ -181,20 +186,20 @@ export function imageForwarder(api, destination, enabled = process.env.TELEGRAM_
       lastTurn = turn;
     }
     const reply = parseReply(text);
-    let caption = reply.text;
     if (!generated.length && !reply.embeds.length) {
       if (text) await deliver(text);
       return;
     }
-    if (caption.length > 1024) {
-      await deliver(caption);
-      caption = '';
+    let caption = reply.text ? {source: reply.text, ...formatMarkdown(reply.text)} : undefined;
+    if (caption?.text.length > 1024) {
+      await deliver(caption.source);
+      caption = undefined;
     }
     let batch = [];
     const flush = async () => {
       await sendBatch(api, destination, batch, caption, deliver);
       batch = [];
-      caption = '';
+      caption = undefined;
     };
     const errors = [];
     for (const source of [...reply.embeds, ...generated]) {
@@ -216,7 +221,7 @@ export function imageForwarder(api, destination, enabled = process.env.TELEGRAM_
     }
     if (!destination()) return;
     if (batch.length) await flush();
-    else if (caption) await deliver(caption);
+    else if (caption) await deliver(caption.source);
     if (errors.length && destination()) {
       const unavailable = errors.filter(text => text !== ui.imageUnavailable);
       await deliver([ui.imageUnavailable, ...unavailable].join('\n'));
