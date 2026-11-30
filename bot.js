@@ -1,6 +1,6 @@
 import { ui } from './messages.js';
 import { GeneratedImages, imageForwarder } from './images.js';
-import { collectUpdate, downloadTelegramFile, incomingImages } from './incoming.js';
+import { collectUpdate, downloadTelegramFile, incomingAudio, incomingImages, transcribeCodexAudio } from './incoming.js';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { on, once } from 'node:events';
@@ -360,6 +360,16 @@ export async function queueTelegramPrompt(api, socketPath, thread, message, text
   await acknowledgeMessage(api, message);
 }
 
+export function audioInbox({api, socketPath, tokenId, route, questions, steer, handle,
+  transcribe = process.env.TELEGRAM_TRANSCRIBE_AUDIO === 'true' ? transcribeCodexAudio : undefined,
+  directory = new URL('.', import.meta.url)}) {
+  return incomingAudio({
+    api, root: fileURLToPath(new URL(`.telegram-audio-${tokenId}/`, directory)), route, questions, steer, handle,
+    reply: (message, text) => sendText(api, message.chat.id, text, message.message_thread_id),
+    submit: (thread, message, text) => queueTelegramPrompt(api, socketPath, thread, message, text), transcribe,
+  });
+}
+
 export function imageInbox(api, socketPath, tokenId, route, questions, steer, directory = new URL('.', import.meta.url)) {
   return incomingImages({
     api, root: fileURLToPath(new URL(`.telegram-images-${tokenId}/`, directory)), route, questions, steer,
@@ -587,6 +597,7 @@ async function main() {
   }
   const token = process.env.TELEGRAM_BOT_TOKEN || '';
   if (!/^\d+:[\w-]+$/.test(token)) throw new Error('Set TELEGRAM_BOT_TOKEN in .env');
+  const tokenId = token.split(':')[0];
   const api = telegram(token);
   delete process.env.TELEGRAM_BOT_TOKEN;
   if (process.argv[2] === '--id') return discoverId(api);
@@ -602,12 +613,15 @@ async function main() {
     const { stdout } = await exec('codex', ['app-server', 'daemon', 'version'], { timeout: 10000 });
     const { socketPath } = JSON.parse(stdout);
     if (!socketPath) throw new Error('Run codex app-server daemon start');
-    const bridge = new ForumBridge({ api, owner, group: groupId, tokenId: token.split(':')[0], socketPath,
+    const bridge = new ForumBridge({ api, owner, group: groupId, tokenId, socketPath,
       botUsername, defaultProjectDir: process.env.TELEGRAM_DEFAULT_PROJECT_DIR });
     await bridge.start();
-    const images = imageInbox(api, socketPath, token.split(':')[0], m => bridge.imageThread(m),
-      bridge.questions, id => bridge.watchers.get(id)?.steer);
-    await inbox(api, token.split(':')[0], m => bridge.handle(m), undefined, true, images);
+    const route = message => bridge.imageThread(message);
+    const steer = id => bridge.watchers.get(id)?.steer;
+    const images = imageInbox(api, socketPath, tokenId, route, bridge.questions, steer);
+    const receive = audioInbox({api, socketPath, tokenId, route, questions: bridge.questions, steer,
+      handle: message => bridge.handle(message)});
+    await inbox(api, tokenId, receive, undefined, true, images);
     return;
   }
   const thread = process.env.BRIDGE_THREAD_ID || '';
@@ -617,7 +631,7 @@ async function main() {
   const { socketPath } = JSON.parse(stdout);
   if (!socketPath) throw new Error('Run codex app-server daemon start');
   const deliver = (text) => sendText(api, owner, text);
-  const questions = new QuestionReplies(api, fileURLToPath(new URL(`./.questions-${token.split(':')[0]}.json`, import.meta.url)), token.split(':')[0]);
+  const questions = new QuestionReplies(api, fileURLToPath(new URL(`./.questions-${tokenId}.json`, import.meta.url)), tokenId);
   await questions.load();
   let activeThread;
   let steer;
@@ -634,15 +648,17 @@ async function main() {
     turnEnded: (id, turn) => questions.endTurn(id, turn),
   });
   await Promise.race([ready, session]);
-  const images = imageInbox(api, socketPath, token.split(':')[0], m => privateOwner(m, owner) && activeThread,
-    questions, id => id === activeThread && steer);
-  await Promise.race([session, inbox(api, token.split(':')[0],
-    m => {
+  const route = message => privateOwner(message, owner) && activeThread;
+  const steerThread = id => id === activeThread && steer;
+  const images = imageInbox(api, socketPath, tokenId, route, questions, steerThread);
+  const receive = audioInbox({api, socketPath, tokenId, route, questions, steer: steerThread,
+    handle: m => {
       const target = activeThread;
       return handleMessage(m, owner, target, text => queueTelegramPrompt(api, socketPath, target, m, text),
         (text, message) => message ? sendText(api, message.chat.id, text, message.message_thread_id) : deliver(text),
         botUsername, questions, steer);
-    }, undefined, false, images)]);
+    }});
+  await Promise.race([session, inbox(api, tokenId, receive, undefined, false, images)]);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

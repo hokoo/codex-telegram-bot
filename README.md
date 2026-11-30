@@ -81,6 +81,10 @@ For a session created from the Telegram picker, you can recover an unconfirmed t
 
 Send tasks as plain text. If Codex is busy, it handles new messages according to its queue rules. The selected Codex session handles permission requests. Stop the bridge with Ctrl+C.
 
+Send a voice note or audio file of up to 20 MB in a private chat or an open linked topic. The bot keeps the original bytes in the private `.telegram-audio-<bot-id>/` directory and queues its absolute local path with any caption, then reacts with ✍. The file stays on disk for the session to open. You can delete it when you no longer need that path.
+
+Set `TELEGRAM_TRANSCRIBE_AUDIO=true` in `.env` and restart the bot to add a transcript. The bot sends supported audio to ChatGPT's internal dictation endpoint using the local file-backed ChatGPT login from Codex. If dictation fails, the bot queues the original path and tells you in Telegram. When you reply to a pending Codex question with audio, a successful transcript goes directly to that question.
+
 To send images in both directions, set `TELEGRAM_FORWARD_IMAGES=true` in `.env` and restart the bot. The default is `false`.
 
 **Telegram → Codex.** Send a photo, an image as a file, or an album in your private chat or an open linked topic. Put your instructions in the caption. The bot queues one task containing the images in Telegram order with their captions, then reacts with ✍. A separate text message starts a separate task. The bot accepts JPEG, PNG, GIF and WebP up to 20 MB per image. [Telegram file downloads](https://core.telegram.org/bots/api#getfile)

@@ -2,6 +2,7 @@
 node_modules/
 .offset-*
 .telegram-images-*/
+.telegram-audio-*/
 .bot.lock
 
 .bridge-thread

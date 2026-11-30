@@ -9,7 +9,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { handleMessage, imageInbox, inbox, listSessions, parseGroupId, privateOwner, QuestionReplies, queuePrompt, sendText, telegram, watch } from './bot.js';
+import { audioInbox, handleMessage, imageInbox, inbox, listSessions, parseGroupId, privateOwner, QuestionReplies, queuePrompt, sendText, telegram, watch } from './bot.js';
 import { collectUpdate, incomingImages } from './incoming.js';
 import { GeneratedImages, imageForwarder } from './images.js';
 import { ForumBridge, controlRequest, topicLink, topicTitle } from './forum.js';
@@ -496,7 +496,7 @@ test('forum IDs use Telegram numeric conversion across supergroup range', () => 
   assert.throws(() => parseGroupId('-1997852516353'), /TELEGRAM_GROUP_ID/);
 });
 
-test('installed codex queue submits literal Telegram text over the selected Unix socket', {timeout: 10000}, async t => {
+test('installed codex queue submits Telegram text, audio paths and transcripts', {timeout: 10000}, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'tg-queue-test-'));
   const path = join(dir, 'daemon.sock');
   const server = createServer();
@@ -527,6 +527,63 @@ test('installed codex queue submits literal Telegram text over the selected Unix
   const {stdout} = await queuePrompt(path, thread, text);
   assert.match(stdout, /Queued message/);
   assert.deepEqual(inputs, [[thread, text]]);
+
+  const group = -1001234567890;
+  const chat = {id: group, type: 'supergroup', is_forum: true};
+  const voice = {chat, from: {id: 7}, message_thread_id: 2, is_topic_message: true,
+    message_id: 11, voice: {file_id: 'voice'}, caption: '/close'};
+  const audio = {...voice, message_id: 12, voice: undefined, audio: {file_id: 'audio'}, media_group_id: 'group'};
+  const fetched = [], transcribed = [], reactions = [], replies = [], answers = [];
+  const updates = [voice, audio, {...voice, message_id: 13, from: {id: 8}},
+    {...voice, message_id: 14, message_thread_id: 3},
+    {...voice, message_id: 15, voice: {file_id: 'large', file_size: 21 * 1024 * 1024}},
+    {...voice, message_id: 16, reply_to_message: {message_id: 20}}]
+    .map((message, index) => ({update_id: index + 1, message}));
+  const api = async (method, body) => {
+    if (method === 'getUpdates') {
+      if (updates.length) return updates.splice(0);
+      throw new Error('stop polling');
+    }
+    if (method === 'getFile') {
+      fetched.push(body.file_id);
+      return {file_path: body.file_id === 'voice' ? 'voice/file.oga' : 'music/file.mp3'};
+    }
+    if (method === 'setMessageReaction') { reactions.push(body.message_id); return true; }
+    if (method === 'sendMessage') { replies.push([body.message_thread_id, body.text]); return true; }
+    assert.fail(method);
+  };
+  api.download = async path => Buffer.from(path);
+  const directory = pathToFileURL(dir + '/');
+  const bridge = new ForumBridge({api, owner: 7, group, tokenId: '99', dir});
+  bridge.entries = {[thread]: {state: 'open', topicId: 2}, closed: {state: 'closed', topicId: 3}};
+  const route = message => bridge.imageThread(message);
+  const receive = audioInbox({api, socketPath: path, tokenId: '99', route, directory,
+    questions: {answer: (message, target) => answers.push([message.reply_to_message.message_id, target, message.text])},
+    steer: () => undefined, handle: () => assert.fail('Audio went to the ordinary Telegram handler'),
+    transcribe: async (bytes, extension) => {
+      transcribed.push(extension);
+      if (extension === '.mp3') throw new Error('dictation unavailable');
+      assert.equal(bytes.toString(), 'voice/file.oga');
+      return 'Расшифровка';
+    }});
+  const images = {route, deliver: () => assert.fail('Audio went to the image album handler')};
+  await assert.rejects(inbox(api, '99', receive, directory, true, images), /stop polling/);
+  assert.deepEqual(fetched, ['voice', 'audio', 'voice']);
+  assert.deepEqual(transcribed, ['.oga', '.mp3', '.oga']);
+  assert.deepEqual(answers, [[20, thread, 'Расшифровка']]);
+  assert.deepEqual(reactions, [11, 12]);
+  assert.deepEqual(replies, [[2, ui.audioTranscriptionFailed], [2, ui.audioInputFailed]]);
+  assert.equal(inputs.length, 3);
+  for (const [index, suffix, original] of [[1, '.oga', 'voice/file.oga'], [2, '.mp3', 'music/file.mp3']]) {
+    assert.equal(inputs[index][0], thread);
+    const match = /^Telegram audio saved at (".*")\.\n\n\/close(\n\nTelegram audio transcription\nРасшифровка)?$/.exec(inputs[index][1]);
+    assert.ok(match);
+    assert.equal(Boolean(match[2]), index === 1);
+    const saved = JSON.parse(match[1]);
+    assert.ok(saved.endsWith('/audio' + suffix));
+    assert.equal(await readFile(saved, 'utf8'), original);
+    assert.equal((await stat(saved)).mode & 0o777, 0o600);
+  }
 });
 
 test('the WSL helper switches a live subscription and the old thread stops forwarding', {timeout: 6000}, async t => {
