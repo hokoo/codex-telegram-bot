@@ -5,6 +5,8 @@ import { imageType } from './images.js';
 import { ui } from './messages.js';
 
 const downloadLimit = 20 * 1024 * 1024;
+class TelegramFileTooLarge extends Error {}
+
 const dictationTypes = new Map([
   ['.ogg', 'audio/ogg'], ['.wav', 'audio/wav'], ['.mp3', 'audio/mpeg'],
   ['.m4a', 'audio/mp4'], ['.mp4', 'audio/mp4'], ['.webm', 'audio/webm'],
@@ -53,15 +55,19 @@ export async function downloadTelegramFile(token, path) {
     throw new Error('Invalid Telegram file path');
   const url = 'https://api.telegram.org/file/bot' + token + '/' + parts.map(encodeURIComponent).join('/');
   const response = await fetch(url, {signal: AbortSignal.timeout(45000), redirect: 'error'});
-  if (!response.ok || Number(response.headers.get('content-length')) > downloadLimit) {
+  if (!response.ok) {
     await response.body?.cancel();
-    throw new Error('Telegram file unavailable or too large');
+    throw new Error('Telegram file unavailable');
+  }
+  if (Number(response.headers.get('content-length')) > downloadLimit) {
+    await response.body?.cancel();
+    throw new TelegramFileTooLarge();
   }
   let size = 0;
   const chunks = [];
   for await (const chunk of response.body) {
     size += chunk.length;
-    if (size > downloadLimit) throw new Error('Telegram file too large');
+    if (size > downloadLimit) throw new TelegramFileTooLarge();
     chunks.push(chunk);
   }
   return Buffer.concat(chunks, size);
@@ -106,22 +112,32 @@ export function incomingAudio({api, root, route, questions, steer, reply, submit
     if (!transcribe && message.reply_to_message && await questions.answer(message, thread, steer(thread), say)) return;
 
     let dir, path, bytes;
+    let stage = 'getFile';
     try {
-      if (!file.file_id || file.file_size > downloadLimit) throw new Error('Invalid audio attachment');
+      if (file.file_size > downloadLimit) throw new TelegramFileTooLarge();
+      if (!file.file_id) throw new Error('Invalid audio attachment');
       const info = await api('getFile', {file_id: file.file_id}, {noRetry: true});
-      if (info.file_size > downloadLimit) throw new Error('Audio too large');
+      if (info.file_size > downloadLimit) throw new TelegramFileTooLarge();
+      stage = 'download';
       bytes = await api.download(info.file_path);
       if (!bytes.length) throw new Error('Empty audio attachment');
       if (route(message) !== thread) return;
       const ext = extname(info.file_path).toLowerCase();
       const suffix = /^\.[a-z0-9]{1,8}$/.test(ext) ? ext : message.voice ? '.ogg' : '';
+      stage = 'save';
       await mkdir(root, {recursive: true, mode: 0o700});
       dir = await mkdtemp(join(root, 'upload-'));
       path = join(dir, 'audio' + suffix);
       await writeFile(path, bytes, {mode: 0o600});
-    } catch {
+    } catch (error) {
+      const tooLarge = error instanceof TelegramFileTooLarge;
+      if (!tooLarge) {
+        const code = error?.code ?? error?.cause?.code;
+        const detail = typeof code === 'string' && /^[A-Z0-9_]+$/.test(code) ? ` (${code})` : '';
+        console.error(`Telegram audio failed at ${stage} for message ${message.message_id}${detail}.`);
+      }
       if (dir) await rm(dir, {recursive: true, force: true});
-      if (route(message) === thread) await say(ui.audioInputFailed);
+      if (route(message) === thread) await say(tooLarge ? ui.audioTooLarge : ui.audioInputFailed);
       return;
     }
     if (route(message) !== thread) {

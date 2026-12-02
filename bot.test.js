@@ -593,7 +593,8 @@ test('Telegram queues text, audio paths and transcripts with distinct reactions'
   const updates = [voice, audio, {...voice, message_id: 13, from: {id: 8}},
     {...voice, message_id: 14, message_thread_id: 3},
     {...voice, message_id: 15, voice: {file_id: 'large', file_size: 21 * 1024 * 1024}},
-    {...voice, message_id: 16, reply_to_message: {message_id: 20}}]
+    {...voice, message_id: 16, reply_to_message: {message_id: 20}},
+    {...voice, message_id: 17, voice: {file_id: 'unavailable', file_size: 274 * 1024}}]
     .map((message, index) => ({update_id: index + 1, message}));
   const api = async (method, body) => {
     if (method === 'getUpdates') {
@@ -602,13 +603,17 @@ test('Telegram queues text, audio paths and transcripts with distinct reactions'
     }
     if (method === 'getFile') {
       fetched.push(body.file_id);
+      if (body.file_id === 'unavailable') return {file_path: 'voice/unavailable.oga'};
       return {file_path: body.file_id === 'voice' ? 'voice/file.oga' : 'music/file.mp3'};
     }
     if (method === 'setMessageReaction') { reactions.push([body.message_id, body.reaction[0]?.emoji]); return true; }
     if (method === 'sendMessage') { replies.push([body.message_thread_id, body.text]); return true; }
     assert.fail(method);
   };
-  api.download = async path => Buffer.from(path);
+  api.download = async path => {
+    if (path === 'voice/unavailable.oga') throw new Error('Download failed');
+    return Buffer.from(path);
+  };
   const directory = pathToFileURL(dir + '/');
   const bridge = new ForumBridge({api, owner: 7, group, tokenId: '99', dir});
   bridge.entries = {[thread]: {state: 'open', topicId: 2}, closed: {state: 'closed', topicId: 3}};
@@ -625,12 +630,12 @@ test('Telegram queues text, audio paths and transcripts with distinct reactions'
     }});
   const images = {route, deliver: () => assert.fail('Audio went to the image album handler')};
   await assert.rejects(inbox(api, '99', receive, directory, true, images), /stop polling/);
-  assert.deepEqual(fetched, ['voice', 'audio', 'voice']);
+  assert.deepEqual(fetched, ['voice', 'audio', 'voice', 'unavailable']);
   assert.deepEqual(transcribed, ['.oga', '.mp3', '.oga']);
   assert.deepEqual(answers, [[20, thread, 'Расшифровка']]);
   assert.deepEqual(reactions, [[11, '💅'], [11, undefined], [11, '✍'],
     [12, '💅'], [12, undefined], [12, '✍'], [16, '💅'], [16, undefined]]);
-  assert.deepEqual(replies, [[2, ui.audioTranscriptionFailed], [2, ui.audioInputFailed]]);
+  assert.deepEqual(replies, [[2, ui.audioTranscriptionFailed], [2, ui.audioTooLarge], [2, ui.audioInputFailed]]);
   assert.equal(inputs.length, 3);
   for (const [index, suffix, original] of [[1, '.oga', 'voice/file.oga'], [2, '.mp3', 'music/file.mp3']]) {
     assert.equal(inputs[index][0], thread);
