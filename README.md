@@ -50,6 +50,40 @@ If the local Codex daemon is stopped, run `codex app-server daemon start`. Use t
 
 Set `TELEGRAM_BOT_LANGUAGE=ru` in `.env` for a Russian interface or `en` for English (default). Restart the bot after changing the setting. It applies to buttons, statuses, instructions and bot replies in both chat modes. Codex messages, session titles and slash commands keep their original text.
 
+## Start automatically on Linux or WSL2
+
+Complete [First run](#first-run) and stop any bridge you started manually. On WSL2, systemd must be enabled in `/etc/wsl.conf`. Add `systemd=true` under `[boot]`, then restart the distribution when your Codex sessions are idle. To restart just that distribution, run `wsl.exe --terminate <Distro>` in PowerShell and open it again. [Microsoft's WSL systemd guide](https://learn.microsoft.com/en-us/windows/wsl/systemd)
+
+Save the following as `/etc/systemd/system/codex-telegram-bot.service`. Replace `your-user` and the example paths with your Linux username, clone location, and the directories containing `codex`, `node`, and `npm`. Keep `User=` set to the account you use for Codex so the bot can reach the same local daemon and session data.
+
+```ini
+[Unit]
+Description=Codex Telegram Bridge
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=your-user
+WorkingDirectory=/home/your-user/reps/codex-telegram-bot
+Environment=PATH=/home/your-user/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/bin/bash -c 'codex app-server daemon start && exec npm start'
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable the service and check the log, then send `/status` in Telegram.
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now codex-telegram-bot.service
+sudo journalctl -u codex-telegram-bot.service -n 30 --no-pager
+```
+
+The service starts when Linux or the WSL distribution boots. WSL must already be running for Telegram to reach the bridge, and systemd services alone do not keep WSL running. If this service started the Codex daemon, restarting or stopping the service can also interrupt active Codex sessions.
+
 ## Switch sessions in private chat
 
 In the Codex session you want to link, ask the agent to run `use-this-session` from your clone of this project. The helper reads that session's `CODEX_THREAD_ID` and the running bot picks up the selection. Send `/status` in Telegram to verify the connected session UUID.
