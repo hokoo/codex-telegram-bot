@@ -506,8 +506,12 @@ test('Codex replies send clickable Markdown links and formatting with UTF-16 off
   ]);
 });
 
-test('forum title does not use the first prompt preview', () => {
-  assert.equal(topicTitle({preview: 'private first message'}, '00000000-0000-4000-a000-000000000001'), 'Codex 00000000');
+test('forum title falls back for a Telegram link command and keeps substantive names', () => {
+  const id = '00000000-0000-4000-a000-000000000001';
+  assert.equal(topicTitle({preview: 'private first message'}, id), 'Codex 00000000');
+  for (const name of ['Подключи чат к Telegram', 'Подключи этот чат к Телеграму!', 'Attach the current Codex session to Telegram'])
+    assert.equal(topicTitle({name}, id), 'Codex 00000000');
+  assert.equal(topicTitle({name: 'Реакции и форматирование в Telegram-боте'}, id), 'Реакции и форматирование в Telegram-боте');
 });
 
 test('forum IDs use Telegram numeric conversion across supergroup range', () => {
@@ -723,16 +727,17 @@ test('forum control keeps two sessions isolated through concurrent attach, resta
       result = {thread: {id: params.threadId, name: `Session ${params.threadId.slice(-1)}`,
         status: {type: params.threadId === first ? 'active' : 'idle'}}};
     }
-    if (method === 'thread/read') result = {thread: {status: {type: 'idle'}}};
+    if (method === 'thread/read') result = {thread: {name: `Session ${params.threadId.slice(-1)}`, status: {type: 'idle'}}};
     if (method === 'thread/queue/add') {
       requests.push([params.threadId, params.input[0].text]);
       result = {queuedSubmission: {...params, id: 'queued'}};
     }
     ws.send(JSON.stringify(result ? {id, result} : {id, error: {message: method}}));
   }));
-  const reactions = [], photoTopics = [];
+  const reactions = [], photoTopics = [], titleEdits = [];
   const api = async (method, body) => {
     calls.push(method);
+    if (method === 'editForumTopic' && body.name) titleEdits.push(body);
     if (method === 'sendPhoto') photoTopics.push(body.get('message_thread_id'));
     if (method === 'setMessageReaction') {
       reactions.push(body);
@@ -760,6 +765,10 @@ test('forum control keeps two sessions isolated through concurrent attach, resta
   assert.equal(a, again);
   assert.equal(calls.filter(x => x === 'createForumTopic').length, 2);
   assert.equal(bridge.entries[first].title, 'Session 1');
+  bridge.entries[first].title = 'Подключи чат к Telegram';
+  assert.equal(await controlRequest('attach', first, undefined, false, bridge.controlPath), a);
+  assert.equal(bridge.entries[first].title, 'Session 1');
+  assert.deepEqual(titleEdits, [{chat_id: group, message_thread_id: 101, name: 'Session 1'}]);
   for (const name of ['use-this-session', 'bot.js', 'forum.js', 'images.js', 'incoming.js', 'markdown.js', 'messages.js', 'package.json'])
     await copyFile(new URL(`./${name}`, import.meta.url), join(dir, name));
   await symlink(new URL('./node_modules', import.meta.url).pathname, join(dir, 'node_modules'), 'dir');

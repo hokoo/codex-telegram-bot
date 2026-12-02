@@ -34,9 +34,16 @@ export function topicLink(group, id) {
   return `https://t.me/c/${-group - 1_000_000_000_000}/${id}`;
 }
 
+function isTelegramLinkCommand(title) {
+  const text = title?.trim().replace(/\s+/g, ' ').replace(/[.!?]+$/, '').toLowerCase();
+  return /^(?:пожалуйста,? )?(?:подключи(?:те)?|подключить|подключение|привяжи(?:те)?|привязать|привязка) (?:(?:этот|эту|текущий|текущую) )?(?:чат|чата|сессию|сессии)(?: codex)? (?:к|в) (?:telegram|телеграм(?:у)?)$/.test(text) ||
+    /^(?:(?:please )?(?:connect|link|attach) (?:(?:this|the|current) )*(?:codex )?(?:chat|session|conversation) to telegram|подключись к (?:telegram|телеграм(?:у)?)|use-this-session)$/.test(text);
+}
+
 export function topicTitle(thread, id) {
-  const value = typeof thread?.name === 'string' && thread.name.trim() ? thread.name : null;
-  return [...(value || `Codex ${id.slice(0, 8)}`).replace(/\s+/g, ' ').trim()].slice(0, 128).join('');
+  const name = typeof thread?.name === 'string' ? thread.name.replace(/\s+/g, ' ').trim() : '';
+  const title = name && !isTelegramLinkCommand(name) ? name : `Codex ${id.slice(0, 8)}`;
+  return [...title].slice(0, 128).join('');
 }
 
 export class ForumBridge {
@@ -247,7 +254,23 @@ export class ForumBridge {
   async attach(thread) {
     return this.serial(async () => {
       if (!uuid.test(thread)) throw new Error(ui.invalidUuid);
-      if (this.entries[thread]) { await this.ensureWatch(thread); return this.description(thread); }
+      const entry = this.entries[thread];
+      if (entry) {
+        await this.ensureWatch(thread);
+        if (entry.state === 'open' && (isTelegramLinkCommand(entry.title) || entry.title === topicTitle(null, thread))) {
+          const result = await withCodex(this.socketPath, rpc => rpc('thread/read', {threadId: thread, includeTurns: false}));
+          const name = topicTitle(result.thread, thread);
+          if (name === entry.title) return this.description(thread);
+          try {
+            await this.api('editForumTopic', {chat_id: this.group, message_thread_id: entry.topicId, name}, {noRetry: true});
+          } catch (err) {
+            if (!err.definitive || !/(?:\bTOPIC_NOT_MODIFIED\b|topic name is not modified)/i.test(err.message)) throw err;
+          }
+          entry.title = name;
+          await this.save();
+        }
+        return this.description(thread);
+      }
       let metadata;
       try { metadata = await this.watchThread(thread); }
       catch (err) { this.stopWatch(thread); throw err; }
