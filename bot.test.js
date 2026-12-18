@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -9,11 +10,12 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { audioInbox, handleMessage, imageInbox, inbox, listSessions, parseGroupId, privateOwner, QuestionReplies, queueTelegramPrompt, reactToCodexMessage, sendText, telegram, watch } from './bot.js';
+import { audioInbox, handleMessage, imageInbox, inbox, listSessions, parseGroupId, privateOwner, privateProfiles, QuestionReplies, queueTelegramPrompt, reactToCodexMessage, sendText, telegram, watch } from './bot.js';
 import { collectUpdate, incomingImages } from './incoming.js';
 import { GeneratedImages, imageForwarder } from './images.js';
 import { ForumBridge, controlRequest, topicLink, topicTitle } from './forum.js';
 import { ui } from './messages.js';
+import { ProfileRouter } from './profiles.js';
 
 const lightning = '5312016608254762256';
 const execAsync = promisify(execFile);
@@ -774,7 +776,7 @@ test('forum control keeps two sessions isolated through concurrent attach, resta
   assert.equal(await controlRequest('attach', first, undefined, false, bridge.controlPath), a);
   assert.equal(bridge.entries[first].title, 'Session 1');
   assert.deepEqual(titleEdits, [{chat_id: group, message_thread_id: 101, name: 'Session 1'}]);
-  for (const name of ['use-this-session', 'bot.js', 'forum.js', 'images.js', 'incoming.js', 'markdown.js', 'messages.js', 'package.json'])
+  for (const name of ['use-this-session', 'bot.js', 'forum.js', 'images.js', 'incoming.js', 'markdown.js', 'messages.js', 'profiles.js', 'package.json'])
     await copyFile(new URL(`./${name}`, import.meta.url), join(dir, name));
   await symlink(new URL('./node_modules', import.meta.url).pathname, join(dir, 'node_modules'), 'dir');
   const helperEnv = {...process.env, TELEGRAM_GROUP_ID: String(group), CODEX_THREAD_ID: first};
@@ -1568,4 +1570,262 @@ test('unconfirmed image submission retains its files and only confirmed input re
   await assert.rejects(stat(files[1]), {code: 'ENOENT'});
   process.env.TELEGRAM_FORWARD_IMAGES = 'false';
   assert.equal(incomingImages(options), undefined);
+});
+
+test('profile routing uses canonical project roots, exact secondary exceptions, and paid identity', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-profiles-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const project = join(dir, 'project'), nested = join(project, 'nested');
+  await mkdir(nested, {recursive: true});
+  await mkdir(join(dir, 'home-a'));
+  await mkdir(join(dir, 'home-b'));
+  await symlink(project, join(dir, 'project-link'));
+  const login = createHash('sha256').update('paid@example.com').digest('hex');
+  const config = {default: 'a', profiles: {a: {home: join(dir, 'home-a')}, b: {home: join(dir, 'home-b')}},
+    roots: {[project]: 'a', [nested]: 'b'}, accounts: {a: {login}, b: {login: createHash('sha256').update('other@example.com').digest('hex')}}};
+  const router = new ProfileRouter(config);
+  assert.throws(() => new ProfileRouter({...config, accounts: {a: {login}, b: {login}}}), /Invalid Codex profile/);
+  assert.throws(() => new ProfileRouter({...config, profiles: {a: config.profiles.a, b: {home: config.profiles.a.home}}}), /Invalid Codex profile/);
+  assert.equal(await router.forPath(join(dir, 'project-link')), 'a');
+  assert.equal(await router.forPath(nested), 'b');
+  assert.equal(await router.forPath(dir), 'a');
+  assert.equal(await router.forPath(dir, 'a'), 'a');
+  await assert.rejects(router.forPath(project, 'b'), /does not own/);
+  await assert.rejects(router.forPath(dir, 'b'), /does not own/);
+  await assert.rejects(router.verify('a', project, () => ({account: {type: 'api', email: 'paid@example.com', planType: 'pro'}})), /paid account/);
+  await router.verify('a', project, () => ({account: {type: 'chatgpt', email: 'PAID@example.com', planType: 'pro'}}));
+  assert.equal(await router.fromHome(join(dir, 'home-b')), 'b');
+  const manual = new ProfileRouter({default: 'a', profiles: config.profiles});
+  assert.equal(await manual.forPath(project, 'b'), 'b');
+  const disconnected = new ProfileRouter({default: 'a', profiles: config.profiles},
+    {discover: async home => { if (home.endsWith('home-a')) throw new Error('private daemon detail'); return '/tmp/fake-b.sock'; }});
+  await assert.rejects(disconnected.socket('a'), /profile a unavailable$/);
+  assert.equal(await disconnected.socket('b'), '/tmp/fake-b.sock');
+  const bad = join(dir, 'binding.json');
+  await writeFile(bad, '{}');
+  await assert.rejects(ProfileRouter.load(undefined, bad), /Invalid Codex profile binding/);
+});
+
+test('two Codex sockets bind topics to their profile and block a wrong-profile queue', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-profile-sockets-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const ids = ['11111111-1111-4111-a111-111111111111', '22222222-2222-4222-a222-222222222222'];
+  const sockets = [join(dir, 'a.sock'), join(dir, 'b.sock')];
+  const projects = [join(dir, 'a'), join(dir, 'b')];
+  await Promise.all(projects.map(path => mkdir(path)));
+  const queued = [], resumed = [];
+  for (const [index, socket] of sockets.entries()) {
+    const server = createServer();
+    const wss = new WebSocketServer({server});
+    wss.on('connection', ws => ws.on('message', raw => {
+      const {id, method, params} = JSON.parse(raw);
+      if (method === 'initialized') return;
+      let result;
+      if (method === 'initialize') result = {};
+      if (method === 'thread/read' && (params.threadId === ids[index] || index === 1 && params.threadId === ids[0]))
+        result = {thread: {id: params.threadId, cwd: projects[index], name: `Profile ${index}`}};
+      if (method === 'thread/resume' && (params.threadId === ids[index] || index === 1 && params.threadId === ids[0])) {
+        resumed.push([index, params.threadId]);
+        result = {thread: {id: params.threadId, cwd: projects[index]}};
+      }
+      if (method === 'thread/queue/add') {
+        queued.push([index, params.threadId]);
+        result = {queuedSubmission: {id: 'q', clientUserMessageId: params.clientUserMessageId}};
+      }
+      ws.send(JSON.stringify(result ? {id, result} : {id, error: {message: 'missing thread'}}));
+    }));
+    server.listen(socket);
+    await once(server, 'listening');
+    t.after(async () => { for (const ws of wss.clients) ws.terminate(); await new Promise(resolve => server.close(resolve)); });
+  }
+  const profiles = new ProfileRouter({default: 'a', profiles: {a: {socketPath: sockets[0]}, b: {socketPath: sockets[1]}},
+    roots: {[projects[0]]: 'a', [projects[1]]: 'b'}});
+  let nextTopic = 100;
+  const bridge = new ForumBridge({api: async method => method === 'createForumTopic' ? {message_thread_id: ++nextTopic} : {},
+    owner: 7, group: -1001234567890, tokenId: '99', profiles, dir});
+  t.after(() => bridge.close());
+  await bridge.start();
+  await assert.rejects(bridge.attach(ids[0]), /Choose a Codex profile/);
+  await bridge.attach(ids[0], 'a');
+  await bridge.attach(ids[1], 'b');
+  assert.equal(bridge.entries[ids[0]].profile, 'a');
+  assert.equal(bridge.entries[ids[1]].profile, 'b');
+  await assert.rejects(bridge.attach(ids[0], 'b'), /profile differs/);
+  await assert.rejects(bridge.action('status', ids[0], undefined, false, 'b'), /profile differs/);
+  const saved = bridge.entries[ids[0]].profile;
+  delete bridge.entries[ids[0]].profile;
+  await assert.rejects(bridge.action('close', ids[0], undefined, false, 'b'), /profile differs/);
+  bridge.entries[ids[0]].profile = saved;
+  assert.ok(!resumed.some(([index, id]) => index === 1 && id === ids[0]));
+  await queueTelegramPrompt(async () => ({}), id => bridge.socketFor(id), '99', ids[1],
+    {chat: {id: bridge.group}, message_id: 1}, 'hello');
+  assert.deepEqual(queued, [[1, ids[1]]]);
+});
+
+test('helper records the calling CODEX_HOME profile in private mode', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-profile-helper-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  for (const name of ['use-this-session', 'profiles.js', 'package.json'])
+    await copyFile(new URL(`./${name}`, import.meta.url), join(dir, name));
+  const homeA = join(dir, 'a'), homeB = join(dir, 'b');
+  await mkdir(homeA);
+  await mkdir(homeB);
+  const thread = '33333333-3333-4333-a333-333333333333';
+  const env = {...process.env, CODEX_HOME: homeB, CODEX_THREAD_ID: thread,
+    TELEGRAM_CODEX_PROFILES: JSON.stringify({default: 'a', profiles: {a: {home: homeA}, b: {home: homeB}}})};
+  delete env.TELEGRAM_GROUP_ID;
+  const result = await execAsync(join(dir, 'use-this-session'), [], {env});
+  assert.match(result.stdout, new RegExp(thread));
+  assert.deepEqual(JSON.parse(await readFile(join(dir, '.bridge-thread.selection.json'), 'utf8')),
+    {profile: 'b', thread});
+});
+
+test('private question replies keep the saved profile, including legacy default questions', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-profile-questions-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const file = join(dir, 'questions.json');
+  const thread = '33333333-3333-4333-a333-333333333333';
+  const api = async () => ({message_id: 15});
+  const questions = new QuestionReplies(api, file, '99');
+  questions.defaultProfile = 'a';
+  await questions.publish(thread, 'turn', {id: 'item', questions: [{title: 'Continue?'}]}, 7, undefined, 'b');
+  const message = {chat: {id: 7}, reply_to_message: {message_id: 15}, message_id: 16, text: 'yes'};
+  let steered = 0;
+  const steer = async () => { steered++; };
+  const reply = async () => {};
+  assert.equal(await questions.answer(message, thread, steer, reply, 'a'), true);
+  assert.equal(steered, 0);
+  assert.equal(await questions.answer(message, thread, steer, reply, 'b'), true);
+  assert.equal(steered, 1);
+  const saved = JSON.parse(await readFile(file, 'utf8'));
+  saved.items[0].state = 'pending';
+  delete saved.items[0].profile;
+  await writeFile(file, JSON.stringify(saved));
+  const legacy = new QuestionReplies(api, file, '99');
+  legacy.defaultProfile = 'a';
+  await legacy.load();
+  assert.equal(await legacy.answer(message, thread, steer, reply, 'b'), true);
+  assert.equal(steered, 1);
+  assert.equal(await legacy.answer(message, thread, steer, reply, 'a'), true);
+  assert.equal(steered, 2);
+});
+
+test('private profiles route and restart on exact sockets while a legacy album waits', {timeout: 10000}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-private-profiles-'));
+  const directory = pathToFileURL(dir + '/');
+  const prior = process.env.TELEGRAM_FORWARD_IMAGES;
+  process.env.TELEGRAM_FORWARD_IMAGES = 'true';
+  t.after(async () => {
+    if (prior === undefined) delete process.env.TELEGRAM_FORWARD_IMAGES;
+    else process.env.TELEGRAM_FORWARD_IMAGES = prior;
+    await rm(dir, {recursive: true, force: true});
+  });
+  const id = '44444444-4444-4444-a444-444444444444';
+  const projects = [join(dir, 'a'), join(dir, 'b')];
+  const sockets = [join(dir, 'a.sock'), join(dir, 'b.sock')];
+  await Promise.all(projects.map(path => mkdir(path)));
+  const resumed = [], queued = [], steered = [], ready = [];
+  const servers = [];
+  let poll, running;
+  for (const [index, socket] of sockets.entries()) {
+    const server = createServer(), wss = new WebSocketServer({server});
+    servers.push({server, wss});
+    wss.on('connection', ws => ws.on('message', raw => {
+      const {id: request, method, params} = JSON.parse(raw);
+      if (method === 'initialized') return;
+      let result = {};
+      if (method === 'thread/read') result = {thread: {id, cwd: projects[index]}};
+      if (method === 'thread/resume') {
+        resumed.push(index);
+        result = {thread: {id, cwd: projects[index]}};
+      }
+      if (method === 'thread/queue/add') {
+        queued.push([index, params.threadId, params.input[0].type]);
+        result = {queuedSubmission: {id: 'queued', clientUserMessageId: params.clientUserMessageId, input: params.input}};
+      }
+      if (method === 'turn/steer') steered.push(index);
+      ws.send(JSON.stringify({id: request, result}));
+    }));
+    server.listen(socket);
+    await once(server, 'listening');
+  }
+  t.after(async () => {
+    if (poll) { poll.reject(new Error('fixture cleanup')); poll = null; }
+    await running?.catch(() => {});
+    for (const {server, wss} of servers) {
+      for (const ws of wss.clients) ws.terminate();
+      wss.close();
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+  const profiles = new ProfileRouter({default: 'a', profiles: {
+    a: {socketPath: sockets[0]}, b: {socketPath: sockets[1]}, c: {socketPath: join(dir, 'unavailable.sock')}},
+    roots: {[projects[0]]: 'a', [projects[1]]: 'b'}});
+  const selected = join(dir, '.bridge-thread.selection.json');
+  const choose = alias => writeFile(selected, JSON.stringify({profile: alias, thread: id}));
+  await choose('b');
+  await writeFile(join(dir, '.questions-99.json'), JSON.stringify({bot: '99', items: [{
+    chat: 7, topic: null, thread: id, turn: 'old-turn', messageId: 20,
+    questionItemId: 'old', question: 'Old?', createdAt: Date.now(), state: 'pending',
+  }]}));
+  const part = {chat: {id: 7, type: 'private'}, from: {id: 7}, message_id: 30,
+    fileId: 'picture', size: 50};
+  await writeFile(join(dir, '.offset-99'), JSON.stringify({time: Date.now(), offset: 1,
+    pending: [{thread: id, parts: [part], late: false, readyAt: 0}], albums: []}));
+  const api = async (method, body) => {
+    if (method === 'getUpdates') return new Promise((resolve, reject) => { poll = {resolve, reject}; });
+    if (method === 'getFile') return {file_path: 'picture.png', file_size: 50};
+    if (method === 'sendMessage') return {message_id: 50};
+    return {};
+  };
+  api.download = async () => Buffer.from(png, 'base64');
+  const until = async test => {
+    for (let i = 0; i < 150; i++) {
+      if (test()) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('private profile fixture timed out');
+  };
+  const send = async message => {
+    await until(() => poll);
+    const current = poll; poll = null;
+    current.resolve([{update_id: Date.now(), message: {chat: {id: 7, type: 'private'},
+      from: {id: 7}, message_id: Date.now() % 100000, ...message}}]);
+  };
+  const start = () => privateProfiles({api, owner: 7, tokenId: '99', botUsername: 'OurBot',
+    profiles, initialThread: '', directory, onReady: key => ready.push(key)});
+  running = start();
+  const stop = async () => {
+    await until(() => poll);
+    const current = poll; poll = null;
+    current.reject(new Error('fixture stop'));
+    await assert.rejects(running, /fixture stop/);
+  };
+  await until(() => ready.includes(`b:${id}`));
+  await send({text: 'b message'});
+  await until(() => queued.some(([index, , type]) => index === 1 && type === 'text'));
+  assert.ok(!queued.some(([index]) => index === 0));
+  assert.ok(!resumed.includes(0));
+  await send({text: 'answer', reply_to_message: {message_id: 20}});
+  await until(() => poll);
+  assert.deepEqual(steered, []);
+  await choose('a');
+  await until(() => ready.includes(`a:${id}`));
+  await until(() => poll);
+  const tick = poll; poll = null; tick.resolve([]);
+  await until(() => queued.some(([index, , type]) => index === 0 && type === 'localImage'));
+  assert.ok(!queued.some(([index, , type]) => index === 1 && type === 'localImage'));
+  await stop();
+  const beforeRestart = ready.filter(key => key === `b:${id}`).length;
+  await choose('c');
+  running = start();
+  await until(() => poll);
+  await send({text: 'answer while offline', reply_to_message: {message_id: 20}});
+  await until(() => poll);
+  assert.deepEqual(steered, []);
+  await choose('b');
+  await until(() => ready.filter(key => key === `b:${id}`).length > beforeRestart);
+  await send({text: 'after restart'});
+  await until(() => queued.filter(([index, , type]) => index === 1 && type === 'text').length >= 2);
+  await stop();
 });

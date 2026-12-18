@@ -2,17 +2,15 @@ import { ui } from './messages.js';
 import { GeneratedImages, imageForwarder } from './images.js';
 import { collectUpdate, downloadTelegramFile, incomingAudio, incomingImages, transcribeCodexAudio } from './incoming.js';
 import { formatMarkdown } from './markdown.js';
-import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { on, once } from 'node:events';
 import { readFileSync, watchFile, unwatchFile } from 'node:fs';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket from 'ws';
+import { ProfileRouter } from './profiles.js';
 
-const exec = promisify(execFile);
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // A queue receipt can echo ten 20 MiB images as base64 in one WebSocket frame.
 const albumPayloadLimit = 280 * 1024 * 1024;
@@ -149,13 +147,14 @@ export class QuestionReplies {
     await rename(tmp, this.file);
   }
 
-  async publish(thread, turn, item, chat, topic) {
+  async publish(thread, turn, item, chat, topic, profile) {
     if (typeof turn !== 'string' || !turn || typeof item.id !== 'string') return;
     return this.serial(async () => {
       for (const [index, question] of item.questions.entries()) {
         if (typeof question?.title !== 'string') continue;
         const questionItemId = JSON.stringify(['request_user_input_async', item.id, index]);
-        if (this.items.some(saved => saved.thread === thread && saved.questionItemId === questionItemId)) continue;
+        if (this.items.some(saved => saved.thread === thread && saved.questionItemId === questionItemId &&
+            (saved.profile || this.defaultProfile || 'default') === (profile || this.defaultProfile || 'default'))) continue;
         const labels = Array.isArray(question.options) ? question.options.slice(0, 32)
           .filter(option => typeof option === 'string') : [];
         const width = Math.floor((3900 - Math.min(question.title.length, 512) - labels.length * 5) / (labels.length || 1));
@@ -166,15 +165,17 @@ export class QuestionReplies {
         });
         if (!Number.isSafeInteger(sent?.message_id)) throw new Error('Telegram did not return a message ID for the question');
         this.items.push({ chat, topic: topic || null, thread, turn, messageId: sent.message_id,
+          ...(profile ? {profile} : {}),
           questionItemId, question: question.title, createdAt: Date.now(), state: 'pending' });
         await this.save();
       }
     });
   }
 
-  async endTurn(thread, turn) {
+  async endTurn(thread, turn, profile) {
     if (!turn) return;
-    return this.endQuestions(item => item.thread === thread && item.turn === turn);
+    return this.endQuestions(item => item.thread === thread && item.turn === turn &&
+      (!profile || (item.profile || this.defaultProfile || 'default') === profile));
   }
 
   async endThread(thread) {
@@ -192,14 +193,15 @@ export class QuestionReplies {
     });
   }
 
-  async answer(message, thread, steer, reply) {
+  async answer(message, thread, steer, reply, profile) {
     const id = message?.reply_to_message?.message_id;
     if (!Number.isSafeInteger(id)) return false;
     await this.lock;
     const item = this.items.find(saved => saved.chat === message.chat.id &&
       saved.topic === (message.message_thread_id || null) && saved.messageId === id);
     if (!item) return false;
-    if (item.thread !== thread || item.state !== 'pending' || !steer) {
+    if (item.thread !== thread || item.state !== 'pending' || !steer ||
+        (profile && (item.profile || this.defaultProfile || 'default') !== profile)) {
       await reply(ui.questionClosed);
       return true;
     }
@@ -331,6 +333,7 @@ export async function watch(socketPath, defaultThread, ready, deliver, selection
         }
       } else if (msg.method === undefined && msg.id === 2) {
         if (msg.result?.thread?.id !== requested) throw new Error('Codex returned a different session');
+        await events.verify?.(msg.result, requested);
         const previous = active;
         await generated.clear();
         imageTurn = undefined;
@@ -391,18 +394,22 @@ export async function watch(socketPath, defaultThread, ready, deliver, selection
 }
 
 async function queueTelegramInput(api, socketPath, bot, threadId, messages, input) {
+  const binding = typeof socketPath === 'function' ? await socketPath(threadId) : socketPath;
+  const socket = typeof binding === 'string' ? binding : binding.socket;
+  const targetThread = typeof binding === 'string' ? threadId : binding.threadId || threadId;
   const clientUserMessageId = telegramMessageId(bot, messages);
   const pending = {};
   queueReactionUpdates.set(clientUserMessageId, pending);
   try {
-    return await withCodex(socketPath, async rpc => {
-      const result = await rpc('thread/queue/add', {threadId, input, clientUserMessageId});
+    return await withCodex(socket, async rpc => {
+      await binding.verify?.(rpc);
+      const result = await rpc('thread/queue/add', {threadId: targetThread, input, clientUserMessageId});
       const receipt = result?.queuedSubmission;
       if (!receipt?.id || receipt.clientUserMessageId !== clientUserMessageId)
         throw new Error('Codex did not confirm the Telegram submission');
       // A user item can arrive on the watcher before the receipt on this socket.
       pending.update ??= Promise.all(messages.map(message => react(api, message, '✍')));
-      try { await rpc('thread/resume', {threadId, excludeTurns: true}); }
+      try { await rpc('thread/resume', {threadId: targetThread, excludeTurns: true}); }
       catch { console.error('Telegram message queued, but Codex did not confirm resume.'); }
       return receipt;
     }, true);
@@ -418,12 +425,14 @@ export function queueTelegramPrompt(api, socketPath, bot, thread, message, text)
 
 export function audioInbox({api, socketPath, tokenId, route, questions, steer, handle,
   transcribe = process.env.TELEGRAM_TRANSCRIBE_AUDIO === 'true' ? transcribeCodexAudio : undefined,
+  transcribeForThread,
   directory = new URL('.', import.meta.url)}) {
   return incomingAudio({
     api, root: fileURLToPath(new URL(`.telegram-audio-${tokenId}/`, directory)), route, questions, steer, handle,
     reply: (message, text) => sendText(api, message.chat.id, text, message.message_thread_id),
     submit: (thread, message, text) => queueTelegramPrompt(api, socketPath, tokenId, thread, message, text),
-    transcribe, transcriptionReaction: (message, active) => react(api, message, active ? '💅' : undefined),
+    transcribe: transcribeForThread || (transcribe && ((bytes, extension) => transcribe(bytes, extension))),
+    transcriptionReaction: (message, active) => react(api, message, active ? '💅' : undefined),
   });
 }
 
@@ -501,8 +510,8 @@ export async function withCodex(socketPath, run, experimental = false) {
   }
 }
 
-export async function listSessions(socketPath, includedThreadIds) {
-  return withCodex(socketPath, async rpc => {
+export async function listSessions(socketPath, includedThreadIds, existingRpc) {
+  const load = async rpc => {
     const sessions = [];
     const cursors = new Set();
     let cursor;
@@ -521,7 +530,8 @@ export async function listSessions(socketPath, includedThreadIds) {
     } while (cursor);
     return [...new Map(sessions.map(thread => [thread.id, thread])).values()]
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  });
+  };
+  return existingRpc ? load(existingRpc) : withCodex(socketPath, load);
 }
 
 export function privateOwner(message, owner) {
@@ -575,6 +585,159 @@ async function discoverId(api) {
   }
 }
 
+export async function privateProfiles({api, owner, tokenId, botUsername, profiles, initialThread,
+  directory = new URL('.', import.meta.url), onReady}) {
+  const selectedFile = new URL('./.bridge-thread.selection.json', directory);
+  const questions = new QuestionReplies(api, fileURLToPath(new URL(`./.questions-${tokenId}.json`, directory)), tokenId);
+  questions.defaultProfile = profiles.config.default;
+  await questions.load();
+  let selected, active, steer, abort, retry;
+  const decode = key => {
+    const cut = key?.indexOf(':');
+    if (cut < 1 || !uuid.test(key.slice(cut + 1))) throw new Error('Invalid private profile selection');
+    return {alias: profiles.profile(key.slice(0, cut)), thread: key.slice(cut + 1)};
+  };
+  const verify = async (rpc, key) => {
+    const {alias, thread} = decode(key);
+    const [result, account] = await Promise.all([
+      rpc('thread/read', {threadId: thread, includeTurns: false}),
+      profiles.config.accounts?.[alias]?.login ? rpc('account/read', {refreshToken: false}) : null,
+    ]);
+    if (result?.thread?.id !== thread) throw new Error('Codex returned a different session');
+    await profiles.verify(alias, result.thread.cwd || result.cwd, () => account);
+  };
+  const binding = async key => {
+    const {alias} = decode(key);
+    const socket = await profiles.socket(alias);
+    return {socket, threadId: decode(key).thread, verify: rpc => verify(rpc, key)};
+  };
+  async function connect(key, signal) {
+    try {
+      const {socket} = await binding(key);
+      await withCodex(socket, rpc => verify(rpc, key));
+      if (signal.aborted || selected !== key) return;
+      const {thread} = decode(key);
+      await watch(socket, thread, (id, _metadata, submit) => {
+        if (signal.aborted || selected !== key) return;
+        active = key;
+        steer = submit;
+        onReady?.(key);
+      }, text => {
+        if (!signal.aborted && selected === key) return sendText(api, owner, text, undefined, {markdown: true});
+      }, undefined, signal, {
+        verify: async result => {
+          const {alias, thread: expected} = decode(key);
+          if (result.thread?.id !== expected) throw new Error('Codex returned a different session');
+          const current = await binding(key);
+          await withCodex(current.socket, current.verify);
+          await profiles.verify(alias, result.thread.cwd || result.cwd, async () =>
+            profiles.config.accounts?.[alias]?.login ? withCodex(current.socket, rpc => rpc('account/read', {refreshToken: false})) : null);
+        },
+        images: imageForwarder(api, () => !signal.aborted && selected === key ? {chat_id: owner} : undefined),
+        userMessage: clientId => reactToCodexMessage(api, tokenId, owner, clientId),
+        questions: (id, turn, item) => questions.publish(id, turn, item, owner, undefined, decode(key).alias),
+        turnEnded: (id, turn) => questions.endTurn(id, turn, decode(key).alias),
+      });
+    } catch {
+      if (!signal.aborted) console.error('Private Codex profile unavailable or session validation failed');
+    } finally {
+      if (!signal.aborted && selected === key) {
+        active = undefined;
+        steer = undefined;
+        retry = setTimeout(() => connect(key, signal), 2500);
+      }
+    }
+  }
+  function selectionChanged() {
+    let next;
+    try {
+      const saved = JSON.parse(readFileSync(selectedFile, 'utf8'));
+      next = `${profiles.profile(saved.profile)}:${saved.thread}`;
+      decode(next);
+    } catch (err) {
+      if (err.code !== 'ENOENT') {
+        abort?.abort();
+        clearTimeout(retry);
+        selected = active = steer = undefined;
+        console.error(`Invalid private selection: ${err.message}`);
+        return;
+      }
+      let legacy = initialThread;
+      try { legacy = readFileSync(new URL('./.bridge-thread', directory), 'utf8').trim(); }
+      catch (missing) { if (missing.code !== 'ENOENT') throw missing; }
+      next = `${profiles.config.default}:${legacy}`;
+    }
+    try { decode(next); }
+    catch (err) {
+      abort?.abort();
+      clearTimeout(retry);
+      selected = active = steer = undefined;
+      console.error(`Invalid private selection: ${err.message}`);
+      return;
+    }
+    if (next === selected && !abort?.signal.aborted) return;
+    abort?.abort();
+    clearTimeout(retry);
+    selected = next;
+    active = undefined;
+    steer = undefined;
+    abort = new AbortController();
+    connect(next, abort.signal);
+  }
+  watchFile(selectedFile, {interval: 300}, selectionChanged);
+  await selectionChanged();
+  const route = message => privateOwner(message, owner) && active;
+  const imageRoute = message => privateOwner(message, owner) && selected;
+  const wrappedQuestions = {answer: (message, key, submit, reply) => {
+    const {alias, thread} = decode(key);
+    return questions.answer(message, thread, submit, reply, alias);
+  }};
+  const steerThread = key => key === active && steer && (async (...args) => {
+    const current = await binding(key);
+    await withCodex(current.socket, current.verify);
+    if (key !== active) throw new Error('Private Codex selection changed');
+    return steer(...args);
+  });
+  const images = imageInbox(api, async key => binding(key), tokenId, imageRoute, wrappedQuestions, steerThread, directory);
+  const receive = audioInbox({api, socketPath: key => binding(key), tokenId, route, questions: wrappedQuestions, directory,
+    steer: steerThread,
+    transcribeForThread: process.env.TELEGRAM_TRANSCRIBE_AUDIO === 'true' ? async (bytes, extension, key) => {
+      const {alias} = decode(key);
+      const current = await binding(key);
+      await withCodex(current.socket, current.verify);
+      return transcribeCodexAudio(bytes, extension, profiles.home(alias));
+    } : undefined,
+    handle: message => {
+      const key = active;
+      const thread = key && decode(key).thread;
+      if (addressedText(message?.text, botUsername) === '/status' && privateOwner(message, owner))
+        return sendText(api, owner, `Codex ${selected || 'unselected'}; ${key ? 'connected' : 'unavailable'}`);
+      return handleMessage(message, owner, thread, text => queueTelegramPrompt(api,
+        async () => {
+          const current = await binding(key);
+          if (key !== active) throw new Error('Private Codex selection changed');
+          return current;
+        }, tokenId, thread, message, text),
+        (text, target) => sendText(api, target?.chat.id ?? owner, text, target?.message_thread_id),
+        botUsername, {answer: (reply, id, submit, say) =>
+          questions.answer(reply, id, submit, say, key ? decode(key).alias : profiles.config.default)}, steerThread(key));
+    },
+  });
+  try {
+    await inbox(api, tokenId, receive, directory, false, images && {
+      route: imageRoute,
+      ready: item => active && decode(active).alias === (String(item.thread).includes(':') ?
+        String(item.thread).split(':')[0] : profiles.config.default),
+      deliver: item => images.deliver({...item, thread: String(item.thread).includes(':') ?
+        item.thread : `${profiles.config.default}:${item.thread}`}),
+    });
+  } finally {
+    abort?.abort();
+    clearTimeout(retry);
+    unwatchFile(selectedFile, selectionChanged);
+  }
+}
+
 export async function inbox(api, tokenId, handle, dir = new URL('.', import.meta.url), callbacks = false, images) {
   const file = new URL(`.offset-${tokenId}`, dir);
   const tmp = new URL(file.href + '.tmp');
@@ -598,10 +761,11 @@ export async function inbox(api, tokenId, handle, dir = new URL('.', import.meta
     await rename(tmp, file);
   }
   async function dispatchReady(now, endOfPoll) {
-    while (pending.length) {
-      const item = pending[0];
+    for (let index = 0; index < pending.length;) {
+      const item = pending[index];
+      if (item.parts && images?.ready && !images.ready(item)) { index++; continue; }
       if (item.group && !item.late && item.parts.length < 10 && (!endOfPoll || item.readyAt > now)) return;
-      pending.shift();
+      pending.splice(index, 1);
       if (item.group && !item.late) recentAlbums.set(item.group, now);
       // Claim before submission. A restart must never execute a task twice.
       await save();
@@ -630,7 +794,9 @@ async function main() {
   if (process.argv[2] === '--control') {
     const { controlRequest } = await import('./forum.js');
     const [action, thread, arg, confirm] = process.argv.slice(3);
-    console.log(await controlRequest(action, thread, arg, confirm === '--confirm' || arg === '--confirm'));
+    const profiles = await ProfileRouter.load();
+    const profile = process.env.CODEX_HOME ? await profiles.fromHome(process.env.CODEX_HOME) : profiles.config.default;
+    console.log(await controlRequest(action, thread, arg, confirm === '--confirm' || arg === '--confirm', undefined, profile));
     return;
   }
   const token = process.env.TELEGRAM_BOT_TOKEN || '';
@@ -645,29 +811,34 @@ async function main() {
   const { username: botUsername } = await api('getMe', {});
   if (!botUsername) throw new Error('Telegram did not return the bot username');
   const group = process.env.TELEGRAM_GROUP_ID;
+  const profiles = await ProfileRouter.load();
   if (group) {
     const groupId = parseGroupId(group);
     const { ForumBridge } = await import('./forum.js');
-    const { stdout } = await exec('codex', ['app-server', 'daemon', 'version'], { timeout: 10000 });
-    const { socketPath } = JSON.parse(stdout);
-    if (!socketPath) throw new Error('Run codex app-server daemon start');
-    const bridge = new ForumBridge({ api, owner, group: groupId, tokenId, socketPath,
+    const socketPath = profiles.aliases().length === 1 ? await profiles.socket(profiles.config.default) : undefined;
+    const bridge = new ForumBridge({ api, owner, group: groupId, tokenId, socketPath, profiles,
       botUsername, defaultProjectDir: process.env.TELEGRAM_DEFAULT_PROJECT_DIR });
     await bridge.start();
     const route = message => bridge.imageThread(message);
     const steer = id => bridge.watchers.get(id)?.steer;
-    const images = imageInbox(api, socketPath, tokenId, route, bridge.questions, steer);
-    const receive = audioInbox({api, socketPath, tokenId, route, questions: bridge.questions, steer,
+    const socketFor = thread => bridge.socketFor(thread);
+    const images = imageInbox(api, socketFor, tokenId, route, bridge.questions, steer);
+    const receive = audioInbox({api, socketPath: socketFor, tokenId, route, questions: bridge.questions, steer,
+      transcribeForThread: process.env.TELEGRAM_TRANSCRIBE_AUDIO === 'true' ? async (bytes, extension, thread) => {
+        const binding = await bridge.socketFor(thread);
+        await withCodex(binding.socket, binding.verify);
+        return transcribeCodexAudio(bytes, extension, profiles.home(binding.alias));
+      } : undefined,
       handle: message => bridge.handle(message)});
     await inbox(api, tokenId, receive, undefined, true, images);
     return;
   }
   const thread = process.env.BRIDGE_THREAD_ID || '';
+  if (profiles.aliases().length > 1 || profiles.config.accounts || process.env.TELEGRAM_CODEX_PROFILES)
+    return privateProfiles({api, owner, tokenId, botUsername, profiles, initialThread: thread});
   if (!uuid.test(thread)) throw new Error('Set BRIDGE_THREAD_ID to the Codex session UUID');
 
-  const { stdout } = await exec('codex', ['app-server', 'daemon', 'version'], { timeout: 10000 });
-  const { socketPath } = JSON.parse(stdout);
-  if (!socketPath) throw new Error('Run codex app-server daemon start');
+  const socketPath = await profiles.socket(profiles.config.default);
   const deliver = (text) => sendText(api, owner, text, undefined, {markdown: true});
   const questions = new QuestionReplies(api, fileURLToPath(new URL(`./.questions-${tokenId}.json`, import.meta.url)), tokenId);
   await questions.load();

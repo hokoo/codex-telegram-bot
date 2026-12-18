@@ -47,12 +47,13 @@ export function topicTitle(thread, id) {
 }
 
 export class ForumBridge {
-  constructor({ api, owner, group, tokenId, socketPath, botUsername, defaultProjectDir, dir = directory }) {
+  constructor({ api, owner, group, tokenId, socketPath, profiles, botUsername, defaultProjectDir, dir = directory }) {
     this.api = api;
     this.owner = owner;
     this.group = group;
     this.tokenId = tokenId;
     this.socketPath = socketPath;
+    this.profiles = profiles;
     this.botUsername = botUsername;
     this.defaultProjectDir = defaultProjectDir;
     this.file = join(dir, `.forum-${tokenId}-${-group}.json`);
@@ -86,6 +87,7 @@ export class ForumBridge {
     const ids = new Set();
     for (const [thread, entry] of Object.entries(data.entries)) {
       if (!uuid.test(thread) || !['creating', 'open', 'closed', 'closing', 'reopening', 'deleting'].includes(entry.state) ||
+          (entry.profile !== undefined && typeof entry.profile !== 'string') ||
           (entry.topicId !== undefined && !topicId(entry.topicId)) ||
           (entry.state !== 'creating' && !topicId(entry.topicId)) || ids.has(entry.topicId))
         throw new Error('The topic registry is corrupted');
@@ -93,6 +95,7 @@ export class ForumBridge {
     }
     if (data.creation && (!['starting', 'binding'].includes(data.creation.state) ||
         typeof data.creation.project !== 'string' || !isAbsolute(data.creation.project) ||
+        (data.creation.profile !== undefined && typeof data.creation.profile !== 'string') ||
         (data.creation.state === 'binding' && !uuid.test(data.creation.thread)) ||
         (data.creation.named !== undefined && typeof data.creation.named !== 'boolean')))
       throw new Error('The new-session reservation is corrupted');
@@ -106,7 +109,61 @@ export class ForumBridge {
     return operation;
   }
 
-  watchThread(thread) {
+  async socketFor(thread, requested) {
+    if (!this.profiles) return {socket: this.socketPath, alias: 'default'};
+    const entry = this.entries[thread];
+    if (!entry && !requested && this.profiles.aliases().length > 1)
+      throw new Error('Choose a Codex profile before attaching a session');
+    if (entry?.profile && requested && entry.profile !== requested) throw new Error('Codex profile differs from topic binding');
+    if (entry && requested && (entry.profile || this.profiles.config.default) !== requested)
+      throw new Error('Codex profile differs from topic binding');
+    const candidates = entry ? [entry.profile || this.profiles.config.default] :
+      requested ? [this.profiles.profile(requested)] : [this.profiles.config.default];
+    const matches = [];
+    for (const alias of candidates) {
+      try {
+        const socket = await this.profiles.socket(alias);
+        const verify = rpc => this.verifyRpc(thread, alias, rpc);
+        const result = await withCodex(socket, verify);
+        matches.push({alias, socket, result, verify});
+      } catch (err) {
+        if (entry || requested) throw new Error('Codex session profile unavailable or validation failed');
+      }
+    }
+    if (matches.length !== 1) throw new Error(matches.length ? 'Ambiguous Codex session profile' : 'Codex session profile unavailable or unknown');
+    return matches[0];
+  }
+
+  async verifyRpc(thread, alias, rpc) {
+    const [read, account] = await Promise.all([
+      rpc('thread/read', {threadId: thread, includeTurns: false}),
+      this.profiles?.config.accounts?.[alias]?.login ? rpc('account/read', {refreshToken: false}) : null,
+    ]);
+    if (read?.thread?.id !== thread) throw new Error('Codex returned a different session');
+    await this.profiles?.verify(alias, read?.thread?.cwd || read?.cwd, () => account);
+    return read;
+  }
+
+  async profileSessions(alias) {
+    if (!this.profiles) return listSessions(this.socketPath);
+    const socket = await this.profiles.socket(alias);
+    return withCodex(socket, async rpc => {
+      const account = this.profiles.config.accounts?.[alias]?.login ?
+        await rpc('account/read', {refreshToken: false}) : null;
+      await this.profiles.verifyAccount(alias, () => account);
+      const sessions = await listSessions(socket, undefined, rpc);
+      const accepted = [];
+      for (const thread of sessions) {
+        try {
+          await this.profiles.verify(alias, thread.cwd, () => account);
+          accepted.push({...thread, profile: alias});
+        } catch { /* A moved project is not offered from the old profile. */ }
+      }
+      return accepted;
+    });
+  }
+
+  watchThread(thread, binding) {
     if (this.watchers.has(thread)) return this.watchers.get(thread).ready;
     const abort = new AbortController();
     let resolve, reject, connected = false;
@@ -118,14 +175,22 @@ export class ForumBridge {
         return { chat_id: this.group, message_thread_id: entry.topicId };
     };
     const images = imageForwarder(this.api, destination);
-    watcher.task = watch(this.socketPath, thread, (_id, metadata, steer) => {
+    watcher.task = Promise.resolve(binding || this.socketFor(thread)).then(({socket, alias}) => watch(socket, thread, (_id, metadata, steer) => {
       connected = true;
-      watcher.steer = steer;
+      watcher.steer = async (...args) => {
+        await this.socketFor(thread, alias);
+        if (this.watchers.get(thread) !== watcher) throw new Error('Codex topic watcher changed');
+        return steer(...args);
+      };
       resolve(metadata);
     }, text => {
       const entry = this.entries[thread];
       if (entry?.state === 'open') return sendText(this.api, this.group, text, entry.topicId, {markdown: true});
     }, undefined, abort.signal, {
+      verify: async result => {
+        if (result.thread?.id !== thread) throw new Error('Codex returned a different session');
+        if (this.profiles) await this.socketFor(thread, alias);
+      },
       get images() { return destination() ? images : undefined; },
       userMessage: clientId => reactToCodexMessage(this.api, this.tokenId, this.group, clientId),
       questions: (id, turn, item) => {
@@ -137,7 +202,7 @@ export class ForumBridge {
         watcher.status = status;
         this.scheduleIndicator(id, status);
       },
-    }).catch(err => {
+    })).catch(err => {
       if (abort.signal.aborted) return;
       if (this.watchers.get(thread) === watcher) {
         this.watchers.delete(thread);
@@ -251,14 +316,15 @@ export class ForumBridge {
     catch (err) { console.error(`Could not subscribe to Codex session ${thread}: ${err.message}`); }
   }
 
-  async attach(thread) {
+  async attach(thread, profile) {
     return this.serial(async () => {
       if (!uuid.test(thread)) throw new Error(ui.invalidUuid);
       const entry = this.entries[thread];
+      const binding = await this.socketFor(thread, profile);
       if (entry) {
         await this.ensureWatch(thread);
         if (entry.state === 'open' && (isTelegramLinkCommand(entry.title) || entry.title === topicTitle(null, thread))) {
-          const result = await withCodex(this.socketPath, rpc => rpc('thread/read', {threadId: thread, includeTurns: false}));
+          const result = binding.result || await withCodex(binding.socket, rpc => rpc('thread/read', {threadId: thread, includeTurns: false}));
           const name = topicTitle(result.thread, thread);
           if (name === entry.title) return this.description(thread);
           try {
@@ -272,11 +338,11 @@ export class ForumBridge {
         return this.description(thread);
       }
       let metadata;
-      try { metadata = await this.watchThread(thread); }
+      try { metadata = await this.watchThread(thread, binding); }
       catch (err) { this.stopWatch(thread); throw err; }
       const title = topicTitle(metadata, thread);
       const iconId = activityIcon(this.watchers.get(thread)?.status);
-      this.entries[thread] = { state: 'creating', title };
+      this.entries[thread] = { state: 'creating', title, ...(this.profiles ? {profile: binding.alias} : {}) };
       await this.save();
       let topic;
       try { topic = await this.api('createForumTopic', { chat_id: this.group, name: title,
@@ -291,6 +357,7 @@ export class ForumBridge {
         throw new Error(ui.noTopicId);
       }
       this.entries[thread] = { state: 'open', title, topicId: topic.message_thread_id,
+        ...(this.profiles ? {profile: binding.alias} : {}),
         iconId: iconId ?? '' };
       await this.save();
       const watcher = this.watchers.get(thread);
@@ -300,10 +367,14 @@ export class ForumBridge {
     });
   }
 
-  async action(action, thread, arg, confirm) {
+  async action(action, thread, arg, confirm, profile) {
     return this.serial(async () => {
       if (!uuid.test(thread)) throw new Error(ui.invalidUuid);
+      if (this.profiles && profile && this.entries[thread] &&
+          (this.entries[thread].profile || this.profiles.config.default) !== profile)
+        throw new Error('Codex profile differs from topic binding');
       if (action === 'recover') {
+        await this.socketFor(thread, profile);
         const id = Number(arg);
         if (!confirm || !topicId(id)) throw new Error(ui.confirmRecovery);
         if (this.entries[thread]?.state !== 'creating') throw new Error(ui.cannotRecover);
@@ -361,50 +432,56 @@ export class ForumBridge {
       choices.map(([, action]) => ({ ...context, ...action })));
   }
 
-  async newSession() {
+  async newSession(profile) {
+    if (this.profiles?.aliases().length > 1 && !profile) throw new Error('Choose a Codex profile before creating a session');
     if (this.creation) return this.creationNotice();
-    const operation = (this.projectOperation ||= { project: null, thread: null });
-    const picker = await (this.projectLoading ||= this.buildProjectPicker(operation)
+    const operation = (this.projectOperation ||= { project: null, thread: null, profile });
+    const picker = await (this.projectLoading ||= this.buildProjectPicker(operation, profile)
       .finally(() => { this.projectLoading = null; }));
     if (this.creation) return this.creationNotice();
-    if (this.projectOperation !== operation) return this.newSession();
+    if (this.projectOperation !== operation) return this.newSession(profile);
     if (!picker) return sendText(this.api, this.group,
       ui.noProjects);
-    await this.pickModel({ operation, picker });
+    await this.pickModel({ operation, picker, profile });
   }
 
-  async pickModel({ operation, picker, cursor }) {
-    const { data, nextCursor } = await withCodex(this.socketPath, rpc =>
-      rpc('model/list', { limit: 20, includeHidden: false, ...(cursor ? { cursor } : {}) }), true);
+  async pickModel({ operation, picker, cursor, profile }) {
+    const alias = profile || this.profiles?.config.default;
+    const socket = this.profiles ? await this.profiles.socket(alias) : this.socketPath;
+    const { data, nextCursor } = await withCodex(socket, async rpc => {
+      if (this.profiles?.config.accounts?.[alias]?.login)
+        await this.profiles.verifyAccount(alias, () => rpc('account/read', {refreshToken: false}));
+      return rpc('model/list', { limit: 20, includeHidden: false, ...(cursor ? { cursor } : {}) });
+    }, true);
     const choices = data.filter(model => !model.hidden).map(model =>
       [model.displayName || model.model, { type: 'model', model }]);
     if (nextCursor) choices.push([ui.next, { type: 'models', cursor: nextCursor }]);
     if (!choices.length) return sendText(this.api, this.group, ui.noModels);
-    await this.sendChoices(ui.pickModel, choices, { operation, picker });
+    await this.sendChoices(ui.pickModel, choices, { operation, picker, profile });
   }
 
-  pickEffort({ operation, picker, model }) {
+  pickEffort({ operation, picker, model, profile }) {
     const efforts = model.supportedReasoningEfforts.map(option => option.reasoningEffort);
     if (!efforts.length) efforts.push(model.defaultReasoningEffort);
     return this.sendChoices(ui.pickEffort(model.displayName || model.model),
       efforts.map(effort => [
         effort === model.defaultReasoningEffort ? ui.defaultEffort(effort) : effort,
         { type: 'effort', effort },
-      ]), { operation, picker, model });
+      ]), { operation, picker, model, profile });
   }
 
-  pickSpeed({ operation, picker, model, effort }) {
+  pickSpeed({ operation, picker, model, effort, profile }) {
     const fast = model.serviceTiers?.find(tier => tier.id === 'priority' ||
       tier.id === 'fast' || tier.name?.toLowerCase() === 'fast')?.id ??
       (model.additionalSpeedTiers?.includes('fast') ? 'priority' : null);
     const choices = [[ui.standardSpeed, { type: 'speed', serviceTier: 'default' }]];
     if (fast) choices.push(['Fast', { type: 'speed', serviceTier: fast }]);
     return this.sendChoices(ui.pickSpeed(model.displayName || model.model, effort), choices,
-      { operation, picker, settings: { model: model.model, config: { model_reasoning_effort: effort } } });
+      { operation, picker, profile, settings: { model: model.model, config: { model_reasoning_effort: effort } } });
   }
 
-  async buildProjectPicker(operation) {
-    const sessions = await listSessions(this.socketPath);
+  async buildProjectPicker(operation, profile) {
+    const sessions = profile ? await this.profileSessions(profile) : await listSessions(this.socketPath);
     const projects = [...new Set([this.defaultProjectDir, ...sessions.map(thread => thread.cwd)]
       .filter(path => typeof path === 'string' && isAbsolute(path)))];
     const available = [];
@@ -417,7 +494,7 @@ export class ForumBridge {
     return {
       text: ui.pickProject + '\n' + available.map((path, i) => `${i + 1}. ${path.length > 220 ? `…${path.slice(-219)}` : path}`).join('\n'),
       rows: available.map((project, i) => [{ text: `${i + 1}. ${basename(project) || project}`.slice(0, 64), callback_data: `panel:${i}` }]),
-      offered: available.map(project => ({ type: 'project', project, operation })),
+      offered: available.map(project => ({ type: 'project', project, operation, profile })),
     };
   }
 
@@ -431,25 +508,38 @@ export class ForumBridge {
   }
 
   async createSession(project, action) {
+    if (this.profiles?.aliases().length > 1 && !action.profile)
+      throw new Error('Choose a Codex profile before creating a session');
+    const profile = action.profile || this.profiles?.config.default;
+    const socket = this.profiles ? await this.profiles.socket(profile) : this.socketPath;
+    if (this.profiles) {
+      if (await this.profiles.forPath(project) !== profile) throw new Error('Codex profile does not own this project');
+      const account = this.profiles.config.accounts?.[profile]?.login ?
+        await withCodex(socket, rpc => rpc('account/read', {refreshToken: false})) : null;
+      await this.profiles.verifyAccount(profile, () => account);
+    }
     if (action.operation.thread && this.entries[action.operation.thread]?.state === 'open')
       return this.sendCreatedLink(action.operation.thread);
     const reservation = await this.serial(async () => {
       if (action.operation.project) return false;
       if (this.creation) return false;
-      const sessions = await listSessions(this.socketPath);
+      const sessions = await listSessions(socket);
       const fromAccount = sessions.some(thread => thread.cwd === project);
       if (!fromAccount && project !== this.defaultProjectDir) throw new Error(ui.projectRemoved);
       if (!isAbsolute(project) || !(await stat(project)).isDirectory()) throw new Error(ui.projectMissing);
       action.operation.project = project;
-      this.creation = { state: 'starting', project };
+      this.creation = { state: 'starting', project, ...(profile ? {profile} : {}) };
       await this.save();
       let dispatched = false;
       try {
-        await withCodex(this.socketPath, async rpc => {
+        await withCodex(socket, async rpc => {
+          if (this.profiles?.config.accounts?.[profile]?.login)
+            await this.profiles.verifyAccount(profile, () => rpc('account/read', {refreshToken: false}));
           dispatched = true;
           const started = await rpc('thread/start', { cwd: project, ephemeral: false, ...action.settings });
           if (!uuid.test(started?.thread?.id)) throw new Error(ui.missingUuid);
-          this.creation = { state: 'binding', project, thread: started.thread.id, named: false };
+          this.creation = { state: 'binding', project, thread: started.thread.id, named: false,
+            ...(profile ? {profile} : {}) };
           await this.save();
           action.operation.thread = started.thread.id;
           await rpc('thread/name/set', { threadId: started.thread.id, name: `Codex · ${basename(project)}` });
@@ -482,14 +572,17 @@ export class ForumBridge {
     if (!pending || pending.state !== 'binding') return this.creationNotice();
     try {
       if (!pending.named) {
-        await withCodex(this.socketPath, rpc => rpc('thread/name/set', {
-          threadId: pending.thread, name: `Codex · ${basename(pending.project)}`,
-        }));
+        await withCodex(this.profiles ? await this.profiles.socket(pending.profile || this.profiles.config.default) : this.socketPath, async rpc => {
+          if (this.profiles) await this.verifyRpc(pending.thread, pending.profile || this.profiles.config.default, rpc);
+          return rpc('thread/name/set', {
+            threadId: pending.thread, name: `Codex · ${basename(pending.project)}`,
+          });
+        });
         await this.serial(async () => {
           if (this.creation?.thread === pending.thread) { this.creation.named = true; await this.save(); }
         });
       }
-      const result = await this.attach(pending.thread);
+      const result = await this.attach(pending.thread, pending.profile);
       await this.serial(async () => {
         if (this.creation?.thread === pending.thread) { this.creation = null; await this.save(); }
       });
@@ -695,7 +788,7 @@ export class ForumBridge {
     }
     if (command.startsWith('/')) return;
     if (this.entries[thread].state !== 'open') return reply(ui.checkReopen);
-    try { await queueTelegramPrompt(this.api, this.socketPath, this.tokenId, thread, message, text); }
+    try { await queueTelegramPrompt(this.api, id => this.socketFor(id), this.tokenId, thread, message, text); }
     catch { return reply(ui.queueFailed); }
   }
 
@@ -731,8 +824,8 @@ export class ForumBridge {
           socket.end(JSON.stringify({ error: 'Invalid request' }) + '\n');
           return;
         }
-        const { action, thread, arg, confirm } = request;
-        const run = action === 'attach' ? this.attach(thread) : this.action(action, thread, arg, confirm);
+        const { action, thread, arg, confirm, profile } = request;
+        const run = action === 'attach' ? this.attach(thread, profile) : this.action(action, thread, arg, confirm, profile);
         run.then(result => socket.end(JSON.stringify({ result }) + '\n'), err => socket.end(JSON.stringify({ error: err.message }) + '\n'));
       });
     });
@@ -759,10 +852,10 @@ export class ForumBridge {
   }
 }
 
-export async function controlRequest(action, thread, arg, confirm, path = controlPath) {
+export async function controlRequest(action, thread, arg, confirm, path = controlPath, profile) {
   const socket = createConnection(path);
   await once(socket, 'connect');
-  socket.write(JSON.stringify({ action, thread, arg, confirm }) + '\n');
+  socket.write(JSON.stringify({ action, thread, arg, confirm, profile }) + '\n');
   let text = '';
   for await (const chunk of socket) text += chunk;
   const answer = JSON.parse(text);

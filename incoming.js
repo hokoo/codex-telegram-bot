@@ -25,11 +25,11 @@ function audioFile(message) {
   return message?.voice || message?.audio || (/^audio\//i.test(doc?.mime_type) ? doc : undefined);
 }
 
-export async function transcribeCodexAudio(bytes, extension) {
+export async function transcribeCodexAudio(bytes, extension, home = process.env.CODEX_HOME || join(homedir(), '.codex')) {
   if (extension === '.oga' || extension === '.opus') extension = '.ogg';
   const type = dictationTypes.get(extension);
   if (!type) throw new Error('Unsupported dictation format');
-  const authPath = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json');
+  const authPath = join(home, 'auth.json');
   const {tokens} = JSON.parse(await readFile(authPath, 'utf8'));
   if (typeof tokens?.access_token !== 'string' || !tokens.access_token) throw new Error('Codex login unavailable');
   const headers = {authorization: 'Bearer ' + tokens.access_token, 'user-agent': 'codex-cli'};
@@ -147,7 +147,7 @@ export function incomingAudio({api, root, route, questions, steer, reply, submit
     let transcript;
     if (transcribe) {
       const reacting = transcriptionReaction(message, true);
-      try { transcript = await transcribe(bytes, extname(path)); }
+      try { transcript = await transcribe(bytes, extname(path), thread); }
       catch { /* The original is available for delivery even if dictation fails. */ }
       finally {
         await reacting;
@@ -183,7 +183,9 @@ export function incomingImages({api, root, route, questions, steer, reply, submi
       const first = parts[0];
       const allowed = () => {
         const current = route(first);
-        return current && (first.chat.type === 'private' || current === thread);
+        return current && (current === thread || first.chat.type === 'private' &&
+          !String(thread).includes(':') && !String(current).includes(':') || first.chat.type === 'private' &&
+          String(current).split(':')[0] === String(thread).split(':')[0]);
       };
       if (!allowed()) return;
       const say = text => reply(first, text);

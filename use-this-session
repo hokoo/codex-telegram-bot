@@ -18,15 +18,29 @@ if [[ -n $group ]]; then
         attach|status|close|reopen|delete|recover) ;;
         *) echo 'Available actions: close, reopen, delete --confirm, recover TOPIC_ID --confirm, status' >&2; exit 2 ;;
     esac
-    node ./bot.js --control "$action" "$thread" "${@:2}"
+    node --env-file-if-exists=.env ./bot.js --control "$action" "$thread" "${@:2}"
     exit
 fi
 if (($#)); then
     echo 'Set TELEGRAM_GROUP_ID to manage forum topics.' >&2
     exit 2
 fi
-tmp=$(mktemp .bridge-thread.XXXXXXXX)
-trap 'rm -f -- "$tmp"' EXIT
-printf '%s\n' "$thread" > "$tmp"
-mv -fT -- "$tmp" .bridge-thread
+if [[ -f profiles.js ]]; then
+node --env-file-if-exists=.env --input-type=module -e '
+      import {ProfileRouter} from "./profiles.js";
+      import {writeFile, rename} from "node:fs/promises";
+      const router = await ProfileRouter.load();
+      const profile = process.env.CODEX_HOME ? await router.fromHome(process.env.CODEX_HOME) : router.config.default;
+      const named = router.config.accounts || process.env.TELEGRAM_CODEX_PROFILES;
+      const file = named ? ".bridge-thread.selection.json" : ".bridge-thread";
+      const temp = `${file}.${process.pid}.tmp`;
+      await writeFile(temp, named ? JSON.stringify({profile, thread: process.argv[1]}) : process.argv[1] + "\n", {mode: 0o600});
+      await rename(temp, file);
+    ' "$thread"
+else
+    tmp=$(mktemp .bridge-thread.XXXXXXXX)
+    trap 'rm -f -- "$tmp"' EXIT
+    printf '%s\n' "$thread" > "$tmp"
+    mv -fT -- "$tmp" .bridge-thread
+fi
 printf 'Selected session %s. Run /status in Telegram to see the active session.\n' "$thread"
