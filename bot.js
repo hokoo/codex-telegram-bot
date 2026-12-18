@@ -815,8 +815,7 @@ async function main() {
   if (group) {
     const groupId = parseGroupId(group);
     const { ForumBridge } = await import('./forum.js');
-    const socketPath = profiles.aliases().length === 1 ? await profiles.socket(profiles.config.default) : undefined;
-    const bridge = new ForumBridge({ api, owner, group: groupId, tokenId, socketPath, profiles,
+    const bridge = new ForumBridge({ api, owner, group: groupId, tokenId, profiles,
       botUsername, defaultProjectDir: process.env.TELEGRAM_DEFAULT_PROJECT_DIR });
     await bridge.start();
     const route = message => bridge.imageThread(message);

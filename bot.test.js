@@ -1662,6 +1662,248 @@ test('two Codex sockets bind topics to their profile and block a wrong-profile q
   assert.deepEqual(queued, [[1, ids[1]]]);
 });
 
+test('multi-profile forum panels choose a project first and keep callbacks on their daemon', {timeout: 10000}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-multi-panel-'));
+  const paths = [join(dir, 'a'), join(dir, 'b')], sockets = [join(dir, 'a.sock'), join(dir, 'b.sock')];
+  await Promise.all(paths.map(path => mkdir(path)));
+  const ids = ['11111111-1111-4111-a111-111111111111', '22222222-2222-4222-a222-222222222222'];
+  const created = '33333333-3333-4333-a333-333333333333';
+  const servers = [], requests = [[], []], sent = [], telegramCalls = [];
+  let startedId = created, nextTopic = 100, bridge, defaultAvailable = true, bVisible = true,
+    failTopic = true, failModelA = true;
+  t.after(async () => {
+    await bridge?.close();
+    for (const {server, wss} of servers) {
+      for (const ws of wss.clients) ws.terminate();
+      await new Promise(resolve => server.close(resolve));
+    }
+    await rm(dir, {recursive: true, force: true});
+  });
+  for (const [i, socket] of sockets.entries()) {
+    const server = createServer(), wss = new WebSocketServer({server});
+    servers.push({server, wss});
+    wss.on('connection', ws => ws.on('message', raw => {
+      const {id, method, params} = JSON.parse(raw);
+      if (method === 'initialized') return;
+      requests[i].push({method, params});
+      let result = {};
+      if (['thread/list', 'thread/read'].includes(method) && i === 0 && !defaultAvailable) {
+        ws.send(JSON.stringify({id, error: {message: 'default daemon unavailable'}}));
+        return;
+      }
+      if (method === 'model/list' && i === 0 && failModelA) {
+        ws.send(JSON.stringify({id, error: {message: 'model list unavailable'}}));
+        return;
+      }
+      if (method === 'thread/list') result = {data: i === 0 ?
+        [{id: ids[0], cwd: paths[0], updatedAt: 5, status: {type: 'idle'}}] :
+        bVisible ? [{id: ids[1], cwd: paths[1], updatedAt: 10, status: {type: 'idle'}}] : [], nextCursor: null};
+      if (method === 'thread/read') result = {thread: {id: params.threadId, cwd: paths[i], name: `Account ${i}`}};
+      if (method === 'thread/resume') result = {thread: {id: params.threadId, cwd: paths[i], status: {type: 'idle'}}};
+      if (method === 'model/list') result = {data: [{model: `model-${i}`, defaultReasoningEffort: 'medium',
+        supportedReasoningEfforts: [{reasoningEffort: 'medium'}]}], nextCursor: null};
+      if (method === 'thread/start') result = {thread: {id: startedId, cwd: params.cwd}};
+      if (method === 'thread/queue/add') result = {queuedSubmission: {id: 'q', clientUserMessageId: params.clientUserMessageId}};
+      ws.send(JSON.stringify({id, result}));
+    }));
+    server.listen(socket);
+    await once(server, 'listening');
+  }
+  const group = -1001234567890;
+  const api = async (method, body) => {
+    telegramCalls.push({method, body});
+    if (method === 'getFile') return {file_path: 'voice/file.oga'};
+    if (method === 'sendMessage') {
+      const message = {...body, message_id: 200 + sent.length};
+      sent.push(message);
+      return message;
+    }
+    if (method === 'createForumTopic') {
+      if (failTopic) { failTopic = false; const error = Error('temporary topic failure'); error.definitive = true; throw error; }
+      return {message_thread_id: ++nextTopic};
+    }
+    return true;
+  };
+  api.download = async () => Buffer.from('voice');
+  const profiles = new ProfileRouter({default: 'a', profiles: {a: {socketPath: sockets[0]}, b: {socketPath: sockets[1]}},
+    roots: {[paths[0]]: 'a', [paths[1]]: 'b'}});
+  bridge = new ForumBridge({api, owner: 7, group, tokenId: '99', profiles, dir});
+  await bridge.start();
+  const general = {chat: {id: group, type: 'supergroup', is_forum: true}, from: {id: 7}};
+  const click = (message, label) => {
+    const button = message.reply_markup.inline_keyboard.flat().find(item => item.text.includes(label));
+    assert.ok(button, label);
+    return bridge.handle({id: `callback-${sent.length}`, data: button.callback_data, from: {id: 7},
+      message: {chat: general.chat, message_id: message.message_id}});
+  };
+  await bridge.handle({...general, text: '/sessions'});
+  const menu = sent.at(-1);
+  await click(menu, ui.all);
+  const list = sent.at(-1);
+  assert.match(list.reply_markup.inline_keyboard[1][0].text, /\[b\]/);
+  assert.match(list.reply_markup.inline_keyboard[2][0].text, /\[a\]/);
+  assert.ok(requests.every(batch => batch.some(x => x.method === 'thread/list' && x.params.currentAccountOnly)));
+  bVisible = false;
+  await click(menu, ui.newSession);
+  const picker = sent.at(-1);
+  assert.match(picker.text, /\[b\].*\/b/);
+  await click(picker, '[a]');
+  assert.equal(sent.at(-1).text, ui.actionFailed);
+  await click(picker, '[b]');
+  assert.match(sent.at(-1).text, /Choose a model/);
+  assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].text, 'model-1');
+  await click(sent.at(-1), 'model-1');
+  await click(sent.at(-1), 'medium');
+  const speed = sent.at(-1);
+  await Promise.all([click(speed, ui.standardSpeed), click(speed, ui.standardSpeed)]);
+  assert.equal(requests[0].some(x => x.method === 'thread/start'), false);
+  assert.equal(requests[1].find(x => x.method === 'thread/start').params.model, 'model-1');
+  assert.equal(requests[1].filter(x => x.method === 'thread/start').length, 1);
+  assert.equal(bridge.creation.profile, 'b');
+  await bridge.close();
+  bridge = new ForumBridge({api, owner: 7, group, tokenId: '99', profiles, dir});
+  await bridge.start();
+  await bridge.handle({...general, text: '/sessions'});
+  await click(sent.at(-1), ui.newSession);
+  await click(sent.at(-1), ui.retryLink);
+  assert.equal(bridge.entries[created].profile, 'b');
+  assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].url, topicLink(group, 101));
+  await queueTelegramPrompt(api, id => bridge.socketFor(id), '99', created,
+    {chat: {id: group}, message_id: 999}, 'chosen profile');
+  assert.ok(requests[1].some(x => x.method === 'thread/queue/add' && x.params.threadId === created));
+  assert.equal(requests[0].some(x => x.method === 'thread/queue/add'), false);
+  const voiceProfiles = [];
+  const receiveVoice = audioInbox({api, socketPath: id => bridge.socketFor(id), tokenId: '99',
+    route: message => bridge.imageThread(message), directory: pathToFileURL(dir + '/'),
+    questions: {answer: () => false}, steer: () => undefined, handle: () => assert.fail('voice route'),
+    transcribeForThread: async (_bytes, _extension, id) => {
+      voiceProfiles.push((await bridge.socketFor(id)).alias);
+      return 'voice transcript';
+    }});
+  await receiveVoice({...general, message_thread_id: 101, is_topic_message: true, message_id: 9991,
+    voice: {file_id: 'voice'}});
+  assert.deepEqual(voiceProfiles, ['b']);
+  assert.ok(requests[1].filter(x => x.method === 'thread/queue/add').length >= 2);
+  await click(picker, '[b]');
+  assert.equal(requests[1].filter(x => x.method === 'thread/start').length, 1);
+  await bridge.attach(ids[0], 'a');
+  startedId = ids[0];
+  await bridge.handle({...general, text: '/sessions'});
+  const freshMenu = sent.at(-1);
+  await click(freshMenu, ui.newSession);
+  await click(sent.at(-1), '[b]');
+  await click(sent.at(-1), 'model-1');
+  await click(sent.at(-1), 'medium');
+  await click(sent.at(-1), ui.standardSpeed);
+  assert.equal(bridge.entries[ids[0]].profile, 'a');
+  assert.equal(bridge.creation.thread, ids[0]);
+  assert.equal(requests[1].filter(x => x.method === 'thread/name/set' && x.params.threadId === ids[0]).length, 0);
+  assert.equal(sent.at(-1).text, ui.profileConflict);
+  await click(freshMenu, ui.newSession);
+  const retry = sent.at(-1);
+  assert.match(retry.text, /Retry linking/);
+  await click(retry, ui.retryLink);
+  assert.equal(bridge.entries[ids[0]].profile, 'a');
+  assert.equal(requests[1].filter(x => x.method === 'thread/name/set' && x.params.threadId === ids[0]).length, 0);
+  assert.equal(requests[1].filter(x => x.method === 'thread/start').length, 2);
+  bVisible = true;
+  await click(freshMenu, ui.all);
+  const bList = sent.at(-1);
+  await click(bList, '[b]');
+  assert.equal(bridge.entries[ids[1]].profile, 'b');
+  await bridge.action('close', ids[1], undefined, false, 'b');
+  await click(bList, '[b]');
+  await click(sent.at(-1), ui.reopenTopic);
+  assert.equal(telegramCalls.filter(x => x.method === 'reopenForumTopic').length, 1);
+  assert.equal(bridge.entries[ids[1]].profile, 'b');
+  bVisible = false;
+  await click(bList, '[b]');
+  assert.equal(sent.at(-1).text, ui.sessionRemoved);
+  bVisible = true;
+  profiles.config.accounts = {b: {login: createHash('sha256').update('expected@example.test').digest('hex')}};
+  await click(freshMenu, ui.all);
+  assert.match(sent.at(-1).text, /Unavailable profiles b/);
+  delete profiles.config.accounts;
+  defaultAvailable = false;
+  await click(freshMenu, ui.all);
+  assert.match(sent.at(-1).text, /Unavailable profiles a/);
+  assert.match(sent.at(-1).reply_markup.inline_keyboard[1][0].text, /\[b\]/);
+  await bridge.handle({...general, message_thread_id: 102, text: '/status'});
+  assert.match(sent.at(-1).text, /belongs to Codex profile a/);
+  defaultAvailable = true;
+  profiles.config.roots[paths[0]] = 'b';
+  await assert.rejects(queueTelegramPrompt(api, id => bridge.socketFor(id), '99', ids[0],
+    {chat: {id: group}, message_id: 9992}, 'blocked old topic'), /profile unavailable|validation failed/);
+  profiles.config.roots[paths[0]] = 'a';
+  const legacy = '44444444-4444-4444-a444-444444444444';
+  bridge.creation = {state: 'binding', project: paths[0], thread: legacy, named: true};
+  await bridge.save();
+  await bridge.newSession();
+  const oldRetry = sent.at(-1);
+  bridge.creation = {state: 'binding', project: paths[1], thread: legacy, named: true, profile: 'b'};
+  await bridge.save();
+  await click(oldRetry, ui.retryLink);
+  assert.equal(sent.at(-1).text, ui.expiredButton);
+  assert.equal(bridge.entries[legacy], undefined);
+  bridge.creation = {state: 'binding', project: paths[0], thread: legacy, named: true};
+  await bridge.save();
+  await click(oldRetry, ui.retryLink);
+  assert.equal(bridge.entries[legacy].profile, 'a');
+  assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].url,
+    topicLink(group, bridge.entries[legacy].topicId));
+  const other = join(paths[1], 'other');
+  await mkdir(other);
+  bridge.creation = {state: 'binding', project: other, thread: ids[1], named: false, profile: 'b'};
+  await bridge.save();
+  const starts = requests[1].filter(x => x.method === 'thread/start').length;
+  const names = requests[1].filter(x => x.method === 'thread/name/set').length;
+  const topics = telegramCalls.filter(x => x.method === 'createForumTopic').length;
+  await bridge.newSession();
+  await click(sent.at(-1), ui.retryLink);
+  assert.equal(bridge.creation.project, other);
+  assert.equal(requests[1].filter(x => x.method === 'thread/start').length, starts);
+  assert.equal(requests[1].filter(x => x.method === 'thread/name/set').length, names);
+  assert.equal(telegramCalls.filter(x => x.method === 'createForumTopic').length, topics);
+});
+
+test('single configured profile keeps forum catalogue and shared offline discovery bounded', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-profile-regression-'));
+  const socket = join(dir, 'codex.sock'), server = createServer(), wss = new WebSocketServer({server});
+  t.after(async () => {
+    for (const ws of wss.clients) ws.terminate();
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, {recursive: true, force: true});
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  const id = '44444444-4444-4444-a444-444444444444';
+  wss.on('connection', ws => ws.on('message', raw => {
+    const {id: requestId, method} = JSON.parse(raw);
+    if (method === 'initialized') return;
+    ws.send(JSON.stringify({id: requestId, result: method === 'thread/list' ?
+      {data: [{id, cwd: dir, updatedAt: 1, status: {type: 'idle'}}], nextCursor: null} :
+      method === 'model/list' ? {data: [{model: 'single', defaultReasoningEffort: 'medium',
+        supportedReasoningEfforts: [{reasoningEffort: 'medium'}]}], nextCursor: null} : {}}));
+  }));
+  const sent = [], group = -1001234567890;
+  const profiles = new ProfileRouter({default: 'only', profiles: {only: {socketPath: socket}}});
+  const bridge = new ForumBridge({api: async (method, body) => {
+    if (method === 'sendMessage') { sent.push(body); return {message_id: sent.length}; }
+    return true;
+  }, owner: 7, group, tokenId: '99', profiles, dir});
+  t.after(() => bridge.close());
+  await bridge.panel('all');
+  assert.match(sent[0].reply_markup.inline_keyboard[1][0].text, /Codex 44444444/);
+  assert.doesNotMatch(sent[0].reply_markup.inline_keyboard[1][0].text, /\[only\]/);
+  await bridge.newSession();
+  assert.equal(sent.at(-1).text, ui.pickModel);
+  let discoveries = 0;
+  const offline = new ProfileRouter({default: 'only', profiles: {only: {home: dir}}},
+    {discover: async () => { discoveries++; await new Promise(resolve => setTimeout(resolve, 20)); throw Error('offline'); }});
+  await Promise.allSettled(Array.from({length: 20}, () => offline.socket('only')));
+  assert.equal(discoveries, 1);
+});
+
 test('helper records the calling CODEX_HOME profile in private mode', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'tg-profile-helper-'));
   t.after(() => rm(dir, {recursive: true, force: true}));

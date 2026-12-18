@@ -1,7 +1,7 @@
 import { ui } from './messages.js';
 import { imageForwarder } from './images.js';
 import { createConnection, createServer } from 'node:net';
-import { lstat, stat, chmod, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { lstat, realpath, stat, chmod, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -144,14 +144,14 @@ export class ForumBridge {
     return read;
   }
 
-  async profileSessions(alias) {
+  async profileSessions(alias, ids) {
     if (!this.profiles) return listSessions(this.socketPath);
     const socket = await this.profiles.socket(alias);
     return withCodex(socket, async rpc => {
       const account = this.profiles.config.accounts?.[alias]?.login ?
         await rpc('account/read', {refreshToken: false}) : null;
       await this.profiles.verifyAccount(alias, () => account);
-      const sessions = await listSessions(socket, undefined, rpc);
+      const sessions = await listSessions(socket, ids, rpc);
       const accepted = [];
       for (const thread of sessions) {
         try {
@@ -380,7 +380,9 @@ export class ForumBridge {
         if (this.entries[thread]?.state !== 'creating') throw new Error(ui.cannotRecover);
         if (Object.values(this.entries).some(e => e.topicId === id)) throw new Error(ui.alreadyLinked);
         this.entries[thread] = { ...this.entries[thread], state: 'open', topicId: id };
-        if (this.creation?.thread === thread) {
+        if (this.creation?.thread === thread &&
+            (this.creation.profile || this.profiles?.config.default || 'default') ===
+            (this.entries[thread].profile || this.profiles?.config.default || 'default')) {
           this.creation = null;
           this.projectOperation = null;
         }
@@ -392,6 +394,7 @@ export class ForumBridge {
       if (!entry) return this.description(thread);
       if (entry.state === 'creating') return this.description(thread);
       if (action === 'status') { await this.ensureWatch(thread); return this.description(thread); }
+      if (action === 'reopen' && this.profiles) await this.socketFor(thread, profile);
       if (action === 'delete' && !confirm) throw new Error(ui.confirmDeletion);
       const target = action === 'close' ? 'closed' : action === 'reopen' ? 'open' : action === 'delete' ? 'deleted' : null;
       if (!target) throw new Error(ui.actions);
@@ -433,7 +436,6 @@ export class ForumBridge {
   }
 
   async newSession(profile) {
-    if (this.profiles?.aliases().length > 1 && !profile) throw new Error('Choose a Codex profile before creating a session');
     if (this.creation) return this.creationNotice();
     const operation = (this.projectOperation ||= { project: null, thread: null, profile });
     const picker = await (this.projectLoading ||= this.buildProjectPicker(operation, profile)
@@ -442,6 +444,7 @@ export class ForumBridge {
     if (this.projectOperation !== operation) return this.newSession(profile);
     if (!picker) return sendText(this.api, this.group,
       ui.noProjects);
+    if (this.profiles?.aliases().length > 1) return this.sendPanel(picker.text, picker.rows, picker.offered);
     await this.pickModel({ operation, picker, profile });
   }
 
@@ -481,20 +484,48 @@ export class ForumBridge {
   }
 
   async buildProjectPicker(operation, profile) {
-    const sessions = profile ? await this.profileSessions(profile) : await listSessions(this.socketPath);
-    const projects = [...new Set([this.defaultProjectDir, ...sessions.map(thread => thread.cwd)]
-      .filter(path => typeof path === 'string' && isAbsolute(path)))];
+    const multi = this.profiles?.aliases().length > 1;
+    const aliases = multi ? this.profiles.aliases() : [profile || this.profiles?.config.default];
+    const results = multi ? await Promise.allSettled(aliases.map(alias => this.profileSessions(alias))) :
+      [{status: 'fulfilled', value: this.profiles ? await this.profileSessions(aliases[0]) :
+        await listSessions(this.socketPath)}];
+    const roots = multi ? [
+      ...Object.keys(this.profiles.config.roots || {}),
+      ...Object.values(this.profiles.config.profiles || {}).flatMap(item => item.roots || []),
+    ] : [];
+    const candidates = [{path: this.defaultProjectDir}, ...roots.map(path => ({path})),
+      ...results.flatMap((result, i) => result.status === 'fulfilled' ?
+        result.value.map(thread => ({path: thread.cwd, source: aliases[i]})) : [])]
+      .filter(item => typeof item.path === 'string' && isAbsolute(item.path));
+    const projects = multi ? [] : candidates;
+    if (multi) {
+      const groups = new Map(aliases.map(alias => [alias, []]));
+      for (const item of candidates) {
+        try {
+          const alias = await this.profiles.forCreationPath(item.path, item.source);
+          groups.get(alias)?.push(item);
+        } catch { /* An unavailable or reassigned folder cannot be offered. */ }
+      }
+      while ([...groups.values()].some(group => group.length))
+        for (const group of groups.values()) if (group.length) projects.push(group.shift());
+    }
     const available = [];
-    for (const path of projects) {
-      try { if ((await stat(path)).isDirectory()) available.push(path); }
+    for (const {path, source} of projects) {
+      try {
+        if (!(await stat(path)).isDirectory()) continue;
+        const alias = multi ? await this.profiles.forCreationPath(path, source) : profile;
+        const canonical = await realpath(path);
+        if ((!multi || aliases.includes(alias)) && !available.some(item => item.path === canonical && item.profile === alias))
+          available.push({path: canonical, profile: alias});
+      }
       catch (err) { if (err.code !== 'ENOENT') console.error(`Could not inspect project directory: ${err.message}`); }
       if (available.length === 8) break;
     }
     if (!available.length) return null;
     return {
-      text: ui.pickProject + '\n' + available.map((path, i) => `${i + 1}. ${path.length > 220 ? `…${path.slice(-219)}` : path}`).join('\n'),
-      rows: available.map((project, i) => [{ text: `${i + 1}. ${basename(project) || project}`.slice(0, 64), callback_data: `panel:${i}` }]),
-      offered: available.map(project => ({ type: 'project', project, operation, profile })),
+      text: ui.pickProject + '\n' + available.map(({path, profile: alias}, i) => `${i + 1}. ${multi ? `[${alias}] ` : ''}${path.length > 220 ? `…${path.slice(-219)}` : path}`).join('\n'),
+      rows: available.map(({path, profile: alias}, i) => [{ text: `${i + 1}. ${multi ? `[${alias}] ` : ''}${basename(path) || path}`.slice(0, 64), callback_data: `panel:${i}` }]),
+      offered: available.map(({path, profile: alias}) => ({ type: 'project', project: path, operation, profile: alias })),
     };
   }
 
@@ -504,28 +535,38 @@ export class ForumBridge {
     if (pending.state === 'starting') return sendText(this.api, this.group,
       ui.unconfirmedStart);
     await this.sendPanel(ui.retryBinding(pending.thread, pending.project),
-      [[{ text: ui.retryLink, callback_data: 'panel:0' }]], [{ type: 'retry', id: pending.thread }]);
+      [[{ text: ui.retryLink, callback_data: 'panel:0' }]], [{ type: 'retry', id: pending.thread,
+        profile: pending.profile || this.profiles?.config.default }]);
   }
 
   async createSession(project, action) {
     if (this.profiles?.aliases().length > 1 && !action.profile)
       throw new Error('Choose a Codex profile before creating a session');
     const profile = action.profile || this.profiles?.config.default;
+    if (this.profiles && this.projectOperation && action.operation !== this.projectOperation &&
+        !action.operation?.thread) throw new Error(ui.expiredButton);
     const socket = this.profiles ? await this.profiles.socket(profile) : this.socketPath;
     if (this.profiles) {
-      if (await this.profiles.forPath(project) !== profile) throw new Error('Codex profile does not own this project');
+      if (await this.profiles.forCreationPath(project, profile) !== profile)
+        throw new Error('Codex profile does not own this project');
       const account = this.profiles.config.accounts?.[profile]?.login ?
         await withCodex(socket, rpc => rpc('account/read', {refreshToken: false})) : null;
       await this.profiles.verifyAccount(profile, () => account);
     }
+    if (this.profiles?.aliases().length > 1 && action.operation.project && action.operation.project !== project)
+      throw new Error(ui.expiredButton);
     if (action.operation.thread && this.entries[action.operation.thread]?.state === 'open')
-      return this.sendCreatedLink(action.operation.thread);
+      return this.sendCreatedLink(action.operation.thread, undefined, profile);
     const reservation = await this.serial(async () => {
       if (action.operation.project) return false;
       if (this.creation) return false;
-      const sessions = await listSessions(socket);
-      const fromAccount = sessions.some(thread => thread.cwd === project);
-      if (!fromAccount && project !== this.defaultProjectDir) throw new Error(ui.projectRemoved);
+      const recent = this.profiles ? await this.profileSessions(profile) : await listSessions(socket);
+      const configured = [this.defaultProjectDir, ...Object.entries(this.profiles?.config.roots || {})
+        .filter(([, alias]) => alias === profile).map(([root]) => root),
+        ...(this.profiles?.config.profiles?.[profile]?.roots || [])];
+      const known = (await Promise.all([...recent.map(thread => thread.cwd), ...configured]
+        .filter(Boolean).map(path => realpath(path).catch(() => null)))).includes(project);
+      if (!known) throw new Error(ui.projectRemoved);
       if (!isAbsolute(project) || !(await stat(project)).isDirectory()) throw new Error(ui.projectMissing);
       action.operation.project = project;
       this.creation = { state: 'starting', project, ...(profile ? {profile} : {}) };
@@ -535,6 +576,9 @@ export class ForumBridge {
         await withCodex(socket, async rpc => {
           if (this.profiles?.config.accounts?.[profile]?.login)
             await this.profiles.verifyAccount(profile, () => rpc('account/read', {refreshToken: false}));
+          if (this.profiles && await this.profiles.forCreationPath(project, profile) !== profile)
+            throw new Error('Codex profile does not own this project');
+          if (!(await stat(project)).isDirectory()) throw new Error(ui.projectMissing);
           dispatched = true;
           const started = await rpc('thread/start', { cwd: project, ephemeral: false, ...action.settings });
           if (!uuid.test(started?.thread?.id)) throw new Error(ui.missingUuid);
@@ -542,6 +586,13 @@ export class ForumBridge {
             ...(profile ? {profile} : {}) };
           await this.save();
           action.operation.thread = started.thread.id;
+          if (started.thread.cwd !== undefined &&
+              (typeof started.thread.cwd !== 'string' || await realpath(started.thread.cwd) !== project ||
+                this.profiles && await this.profiles.forCreationPath(started.thread.cwd, profile) !== profile))
+            throw new Error('Codex returned a different project folder');
+          if (this.entries[started.thread.id] &&
+              (this.entries[started.thread.id].profile || this.profiles?.config.default || 'default') !== profile)
+            throw new Error(ui.profileConflict);
           await rpc('thread/name/set', { threadId: started.thread.id, name: `Codex · ${basename(project)}` });
           this.creation.named = true;
           await this.save();
@@ -557,7 +608,7 @@ export class ForumBridge {
       return true;
     });
     if (!reservation) return action.operation.thread && this.entries[action.operation.thread]?.state === 'open' ?
-      this.sendCreatedLink(action.operation.thread) : this.creationNotice();
+      this.sendCreatedLink(action.operation.thread, undefined, profile) : this.creationNotice();
     return this.finishCreation();
   }
 
@@ -570,40 +621,55 @@ export class ForumBridge {
   async completeCreation() {
     const pending = this.creation;
     if (!pending || pending.state !== 'binding') return this.creationNotice();
+    const alias = pending.profile || this.profiles?.config.default;
     try {
-      if (!pending.named) {
-        await withCodex(this.profiles ? await this.profiles.socket(pending.profile || this.profiles.config.default) : this.socketPath, async rpc => {
-          if (this.profiles) await this.verifyRpc(pending.thread, pending.profile || this.profiles.config.default, rpc);
-          return rpc('thread/name/set', {
+      if (this.entries[pending.thread] &&
+          (this.entries[pending.thread].profile || this.profiles?.config.default || 'default') !==
+          (alias || 'default')) throw new Error(ui.profileConflict);
+      if (this.profiles || !pending.named) {
+        await withCodex(this.profiles ? await this.profiles.socket(alias) : this.socketPath, async rpc => {
+          if (this.profiles) {
+            const read = await this.verifyRpc(pending.thread, alias, rpc);
+            if (await realpath(read.thread.cwd) !== await realpath(pending.project))
+              throw new Error('Codex session project differs from reservation');
+          }
+          if (!pending.named) await rpc('thread/name/set', {
             threadId: pending.thread, name: `Codex · ${basename(pending.project)}`,
           });
         });
+      }
+      if (!pending.named) {
         await this.serial(async () => {
           if (this.creation?.thread === pending.thread) { this.creation.named = true; await this.save(); }
         });
       }
-      const result = await this.attach(pending.thread, pending.profile);
+      const result = await this.attach(pending.thread, alias);
       await this.serial(async () => {
         if (this.creation?.thread === pending.thread) { this.creation = null; await this.save(); }
       });
       this.projectOperation = null;
-      await this.sendCreatedLink(pending.thread, result);
+      await this.sendCreatedLink(pending.thread, result, alias);
     } catch (err) {
       console.error(`Could not finish new Codex session ${pending.thread}: ${err.message}`);
-      await this.creationNotice();
+      if (err.message === ui.profileConflict) await sendText(this.api, this.group, ui.profileConflict);
+      else await this.creationNotice();
     }
   }
 
-  async sendCreatedLink(thread, result = this.description(thread)) {
+  async sendCreatedLink(thread, result, profile) {
     const entry = this.entries[thread];
+    if (profile && entry && (entry.profile || this.profiles?.config.default || 'default') !== profile)
+      throw new Error(ui.profileConflict);
     if (entry?.state !== 'open') return this.creationNotice();
+    if (this.profiles) await this.socketFor(thread, profile);
+    result ||= this.description(thread);
     await this.api('sendMessage', { chat_id: this.group, text: ui.sessionLink(result),
       reply_markup: { inline_keyboard: [[{ text: ui.openTopic, url: topicLink(this.group, entry.topicId) }]] } });
   }
 
-  async offerReopen(id, entry) {
+  async offerReopen(id, entry, profile) {
     await this.sendPanel(ui.reopenQuestion(entry.title || `Codex ${id.slice(0, 8)}`),
-      [[{ text: ui.reopenTopic, callback_data: 'panel:0' }]], [{ type: 'reopen', id }]);
+      [[{ text: ui.reopenTopic, callback_data: 'panel:0' }]], [{ type: 'reopen', id, profile }]);
   }
 
   async panel(filter, page = 0) {
@@ -619,20 +685,30 @@ export class ForumBridge {
       rows.push([button(ui.newSession, { type: 'new' })]);
       return this.sendPanel(ui.menu, rows, offered);
     }
-    const sessions = (await listSessions(this.socketPath)).filter(thread => uuid.test(thread.id) &&
+    const multi = this.profiles?.aliases().length > 1;
+    const aliases = multi ? this.profiles.aliases() : [this.profiles?.config.default];
+    const results = multi ? await Promise.allSettled(aliases.map(alias => this.profileSessions(alias))) :
+      [{status: 'fulfilled', value: this.profiles ? await this.profileSessions(aliases[0]) :
+        await listSessions(this.socketPath)}];
+    const failed = results.flatMap((result, i) => result.status === 'rejected' ? [aliases[i] || 'default'] : []);
+    const sessions = results.flatMap(result => result.status === 'fulfilled' ? result.value : [])
+      .filter(thread => uuid.test(thread.id) &&
       (filter === 'all' || (filter === 'active' ? thread.status?.type === 'active' :
         ['idle', 'notLoaded'].includes(thread.status?.type))));
+    sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0) ||
+      String(a.profile || '').localeCompare(String(b.profile || '')) || a.id.localeCompare(b.id));
     const pageCount = Math.max(1, Math.ceil(sessions.length / 5));
     page = Math.max(0, Math.min(page, pageCount - 1));
     for (const thread of sessions.slice(page * 5, page * 5 + 5))
-      rows.push([button(`${sessionStatus(thread)} ${sessionLabel(thread)}`, { type: 'select', id: thread.id })]);
+      rows.push([button(`${sessionStatus(thread)} ${multi ? `[${thread.profile}] ` : ''}${sessionLabel(thread)}`,
+        { type: 'select', id: thread.id, profile: thread.profile })]);
     const navigation = [];
     if (page) navigation.push(button(ui.previous, { type: 'list', filter, page: page - 1 }));
     if (page + 1 < pageCount) navigation.push(button(ui.next, { type: 'list', filter, page: page + 1 }));
     if (navigation.length) rows.push(navigation);
     rows.push([button(ui.newSession, { type: 'new' })]);
     const header = ui.sessionList(ui[filter], page + 1, pageCount);
-    await this.sendPanel(`${header}\n${sessions.length ? ui.pickSession : ui.emptyList}`, rows, offered);
+    await this.sendPanel(`${header}\n${failed.length ? ui.profileUnavailable(failed) + '\n' : ''}${sessions.length ? ui.pickSession : ui.emptyList}`, rows, offered);
   }
 
   async handleCallback(callback) {
@@ -650,37 +726,63 @@ export class ForumBridge {
     try {
       if (action.type === 'list') return await this.panel(action.filter, action.page);
       if (action.type === 'new') return await this.newSession();
-      if (action.type === 'project') return await this.createSession(action.project, action);
-      if (action.operation?.thread && this.entries[action.operation.thread]?.state === 'open')
-        return await this.sendCreatedLink(action.operation.thread);
+      if (action.operation && action.operation !== this.projectOperation && !action.operation.thread)
+        throw new Error(ui.expiredButton);
+      if (action.type === 'project') {
+        if (this.profiles?.aliases().length > 1 && !action.settings) {
+          if (action.operation !== this.projectOperation)
+            throw new Error(ui.expiredButton);
+          return await this.pickModel({operation: action.operation,
+            picker: {text: ui.pickProject, rows: [[{text: basename(action.project), callback_data: 'panel:0'}]],
+              offered: [action]}, profile: action.profile});
+        }
+        return await this.createSession(action.project, action);
+      }
+      if (action.operation?.thread && this.entries[action.operation.thread]?.state === 'open') {
+        if (this.profiles?.aliases().length > 1 && action.picker?.offered?.[0]?.project !== action.operation.project)
+          throw new Error(ui.expiredButton);
+        return await this.sendCreatedLink(action.operation.thread, undefined, action.profile);
+      }
       if (action.operation && this.creation) return await this.creationNotice();
       if (action.type === 'models') return await this.pickModel(action);
       if (action.type === 'model') return await this.pickEffort(action);
       if (action.type === 'effort') return await this.pickSpeed(action);
       if (action.type === 'speed') {
-        const { text, rows, offered: projects } = action.picker;
         const settings = { ...action.settings, serviceTier: action.serviceTier };
+        if (this.profiles?.aliases().length > 1)
+          return await this.createSession(action.picker.offered[0].project,
+            {...action.picker.offered[0], settings});
+        const { text, rows, offered: projects } = action.picker;
         return await this.sendPanel(text, rows, projects.map(project => ({ ...project, settings })));
       }
       if (action.type === 'retry') {
-        if (this.creation?.thread === action.id) return await this.finishCreation();
-        if (this.entries[action.id]?.state === 'open') return await this.sendCreatedLink(action.id);
+        if (this.creation?.thread === action.id) {
+          if ((this.creation.profile || this.profiles?.config.default || 'default') !==
+              (action.profile || this.profiles?.config.default || 'default')) throw new Error(ui.expiredButton);
+          return await this.finishCreation();
+        }
+        if (this.entries[action.id]?.state === 'open') return await this.sendCreatedLink(action.id, undefined, action.profile);
         return sendText(this.api, this.group, ui.expiredButton);
       }
-      if (!(await listSessions(this.socketPath, [action.id])).some(thread => thread.id === action.id))
+      if (this.profiles && action.profile) this.profiles.profile(action.profile);
+      const current = this.profiles ? await this.profileSessions(action.profile || this.profiles.config.default, [action.id]) :
+        await listSessions(this.socketPath, [action.id]);
+      if (!current.some(thread => thread.id === action.id))
         return await sendText(this.api, this.group, ui.sessionRemoved);
+      if (this.profiles) await this.socketFor(action.id, action.profile);
       if (action.type === 'select') {
         const entry = this.entries[action.id];
         if (entry?.state === 'closed') {
-          await this.offerReopen(action.id, entry);
+          await this.offerReopen(action.id, entry, action.profile);
           return;
         }
         if (entry && entry.state !== 'open') return await sendText(this.api, this.group, ui.checkState(ui.topicState[entry.state]));
       }
-      const result = action.type === 'reopen' ? await this.action('reopen', action.id) : await this.attach(action.id);
+      const result = action.type === 'reopen' ? await this.action('reopen', action.id, undefined, false, action.profile) :
+        await this.attach(action.id, action.profile);
       const entry = this.entries[action.id];
       if (entry?.state === 'closed') {
-        await this.offerReopen(action.id, entry);
+        await this.offerReopen(action.id, entry, action.profile);
         return;
       }
       await this.api('sendMessage', { chat_id: this.group, text: ui.sessionLink(result),
@@ -690,7 +792,8 @@ export class ForumBridge {
       });
     } catch (err) {
       console.error(`Could not use session panel: ${err.message}`);
-      try { await sendText(this.api, this.group, ui.actionFailed); }
+      try { await sendText(this.api, this.group,
+        [ui.profileConflict, ui.expiredButton].includes(err.message) ? err.message : ui.actionFailed); }
       catch (sendErr) { console.error(`Could not deliver panel error: ${sendErr.message}`); }
     }
   }
@@ -777,7 +880,13 @@ export class ForumBridge {
     if (!thread || !topicId(id)) return;
     if (await this.questions.answer(message, thread, this.watchers.get(thread)?.steer, reply)) return;
     const command = text.split(/\s+/)[0];
-    if (command === '/status') return reply(`Codex ${thread}; ${await this.action('status', thread)}`);
+    if (command === '/status') {
+      const alias = this.entries[thread].profile || this.profiles?.config.default || 'default';
+      try {
+        if (this.profiles) await this.socketFor(thread, alias);
+        return reply(`Codex ${thread}${this.profiles?.aliases().length > 1 ? ` [${alias}]` : ''}; ${await this.action('status', thread)}`);
+      } catch { return reply(ui.topicProfileUnavailable(alias)); }
+    }
     if (['/close', '/reopen', '/delete'].includes(command)) {
       try {
         const result = await this.action(command.slice(1), thread, undefined, text === '/delete confirm');
@@ -795,8 +904,9 @@ export class ForumBridge {
   async start() {
     await this.load();
     await this.questions.load();
-    for (const [thread, entry] of Object.entries(this.entries))
-      if (entry.state === 'open') await this.ensureWatch(thread);
+    const ready = Object.entries(this.entries).filter(([, entry]) => entry.state === 'open')
+      .map(([thread]) => this.ensureWatch(thread));
+    if (!this.profiles) await Promise.allSettled(ready);
     try {
       const info = await lstat(this.controlPath);
       if (!info.isSocket()) throw new Error('The control socket path is occupied by another file');

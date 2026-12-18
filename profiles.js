@@ -38,6 +38,7 @@ export class ProfileRouter {
     this.discover = discover;
     this.account = account;
     this.sockets = new Map();
+    this.pendingSockets = new Map();
   }
 
   static async load(raw = process.env.TELEGRAM_CODEX_PROFILES, binding = bindingFile) {
@@ -119,6 +120,12 @@ export class ProfileRouter {
     return expected;
   }
 
+  forCreationPath(path, source) {
+    const policy = this.config.roots || this.config.accounts ||
+      Object.values(this.config.profiles || {}).some(item => item.roots?.length);
+    return this.forPath(path, policy ? undefined : source);
+  }
+
   async checkSecondary(canonical, alias) {
     let gitRoot = canonical;
     try { gitRoot = (await exec('git', ['-C', canonical, 'rev-parse', '--show-toplevel'], {timeout: 10000})).stdout.trim(); }
@@ -141,8 +148,11 @@ export class ProfileRouter {
       return configured;
     }
     // A stopped daemon must not prevent other profiles from routing.
+    if (!this.pendingSockets.has(alias)) this.pendingSockets.set(alias, Promise.resolve()
+      .then(() => this.discover(this.home(alias)))
+      .finally(() => this.pendingSockets.delete(alias)));
     try {
-      const path = await this.discover(this.home(alias));
+      const path = await this.pendingSockets.get(alias);
       if (!path) throw new Error('Codex daemon unavailable');
       if (this.aliases().some(other => other !== alias &&
           (this.sockets.get(other) || this.config.profiles?.[other]?.socketPath) === path))
