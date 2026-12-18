@@ -1063,6 +1063,13 @@ test('new forum session survives repeated buttons, queues its first prompt, and 
     let result = {};
     if (method === 'thread/list') result = {data: recentVisible ? [{id: '00000000-0000-4000-a000-000000000001', cwd: recent,
       updatedAt: 1, status: {type: 'idle'}}] : [], nextCursor: null};
+    if (method === 'model/list') result = {data: [
+      { model: 'test-sol', displayName: 'Test Sol', defaultReasoningEffort: 'medium',
+        supportedReasoningEfforts: [{reasoningEffort: 'medium'}, {reasoningEffort: 'high'}],
+        serviceTiers: [{id: 'priority', name: 'Fast'}] },
+      { model: 'test-luna', displayName: 'Test Luna', defaultReasoningEffort: 'low',
+        supportedReasoningEfforts: [{reasoningEffort: 'low'}], serviceTiers: [] },
+    ], nextCursor: null};
     if (method === 'thread/start') result = {thread: {id: thread, cwd: params.cwd, status: {type: 'idle'}}};
     if (method === 'thread/name/set') name = params.name;
     if (method === 'thread/resume') result = {thread: {id: params.threadId, name, status: {type: 'idle'}}};
@@ -1107,14 +1114,32 @@ test('new forum session survives repeated buttons, queues its first prompt, and 
   await bridge.handle({...general, text: '/sessions'});
   const menu = sent.at(-1);
   await Promise.all([click(menu, 'panel:3'), click(menu, 'panel:3')]);
-  const picker = sent.at(-2);
+  const buttons = message => message.reply_markup.inline_keyboard.flat().map(button => button.text);
+  const models = sent.at(-2);
+  const repeatedModels = sent.at(-1);
+  assert.equal(models.text, ui.pickModel);
+  assert.deepEqual(buttons(models), ['Test Sol', 'Test Luna']);
+  await click(models, 'panel:0');
+  assert.deepEqual(buttons(sent.at(-1)), [ui.defaultEffort('medium'), 'high']);
+  await click(sent.at(-1), 'panel:1');
+  assert.deepEqual(buttons(sent.at(-1)), [ui.standardSpeed, 'Fast']);
+  await click(sent.at(-1), 'panel:1');
+  const picker = sent.at(-1);
   assert.match(picker.text, /default.*recent/s);
+  await click(repeatedModels, 'panel:1');
+  assert.deepEqual(buttons(sent.at(-1)), [ui.defaultEffort('low')]);
+  await click(sent.at(-1), 'panel:0');
+  assert.deepEqual(buttons(sent.at(-1)), [ui.standardSpeed]);
+  await click(sent.at(-1), 'panel:0');
   const repeatedPicker = sent.at(-1);
   assert.notEqual(repeatedPicker.message_id, picker.message_id);
   assert.equal(repeatedPicker.text, picker.text);
+  assert.equal(rpc.filter(x => x.method === 'thread/start').length, 0);
   await Promise.all([click(picker, 'panel:0'), click(repeatedPicker, 'panel:1')]);
   assert.equal(rpc.filter(x => x.method === 'thread/start').length, 1);
-  assert.equal(rpc.find(x => x.method === 'thread/start').params.cwd, project);
+  assert.deepEqual(rpc.find(x => x.method === 'thread/start').params, {
+    cwd: project, ephemeral: false, model: 'test-sol', config: {model_reasoning_effort: 'high'}, serviceTier: 'priority',
+  });
   assert.equal(rpc.filter(x => x.method === 'thread/name/set').length, 1);
   assert.equal(calls.filter(x => x.method === 'createForumTopic').length, 1);
   assert.deepEqual(calls.find(x => x.method === 'createForumTopic').body, {chat_id: group, name: 'Codex · default'});
@@ -1132,6 +1157,7 @@ test('new forum session survives repeated buttons, queues its first prompt, and 
   assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].url, topicLink(group, 303));
   recentVisible = false;
   await click(menu, 'panel:3');
+  for (const choice of ['panel:1', 'panel:0', 'panel:0']) await click(sent.at(-1), choice);
   assert.match(sent.at(-1).text, /default/);
   assert.doesNotMatch(sent.at(-1).text, /recent/);
   await bridge.handle({...general, message_thread_id: 303, message_id: 501, text: 'first real prompt'});

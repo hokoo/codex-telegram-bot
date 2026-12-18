@@ -356,6 +356,11 @@ export class ForumBridge {
     return sent.message_id;
   }
 
+  sendChoices(text, choices, context) {
+    return this.sendPanel(text, choices.map(([label], index) => [{ text: label, callback_data: `panel:${index}` }]),
+      choices.map(([, action]) => ({ ...context, ...action })));
+  }
+
   async newSession() {
     if (this.creation) return this.creationNotice();
     const operation = (this.projectOperation ||= { project: null, thread: null });
@@ -365,7 +370,37 @@ export class ForumBridge {
     if (this.projectOperation !== operation) return this.newSession();
     if (!picker) return sendText(this.api, this.group,
       ui.noProjects);
-    await this.sendPanel(picker.text, picker.rows, picker.offered);
+    await this.pickModel({ operation, picker });
+  }
+
+  async pickModel({ operation, picker, cursor }) {
+    const { data, nextCursor } = await withCodex(this.socketPath, rpc =>
+      rpc('model/list', { limit: 20, includeHidden: false, ...(cursor ? { cursor } : {}) }), true);
+    const choices = data.filter(model => !model.hidden).map(model =>
+      [model.displayName || model.model, { type: 'model', model }]);
+    if (nextCursor) choices.push([ui.next, { type: 'models', cursor: nextCursor }]);
+    if (!choices.length) return sendText(this.api, this.group, ui.noModels);
+    await this.sendChoices(ui.pickModel, choices, { operation, picker });
+  }
+
+  pickEffort({ operation, picker, model }) {
+    const efforts = model.supportedReasoningEfforts.map(option => option.reasoningEffort);
+    if (!efforts.length) efforts.push(model.defaultReasoningEffort);
+    return this.sendChoices(ui.pickEffort(model.displayName || model.model),
+      efforts.map(effort => [
+        effort === model.defaultReasoningEffort ? ui.defaultEffort(effort) : effort,
+        { type: 'effort', effort },
+      ]), { operation, picker, model });
+  }
+
+  pickSpeed({ operation, picker, model, effort }) {
+    const fast = model.serviceTiers?.find(tier => tier.id === 'priority' ||
+      tier.id === 'fast' || tier.name?.toLowerCase() === 'fast')?.id ??
+      (model.additionalSpeedTiers?.includes('fast') ? 'priority' : null);
+    const choices = [[ui.standardSpeed, { type: 'speed', serviceTier: 'default' }]];
+    if (fast) choices.push(['Fast', { type: 'speed', serviceTier: fast }]);
+    return this.sendChoices(ui.pickSpeed(model.displayName || model.model, effort), choices,
+      { operation, picker, settings: { model: model.model, config: { model_reasoning_effort: effort } } });
   }
 
   async buildProjectPicker(operation) {
@@ -412,7 +447,7 @@ export class ForumBridge {
       try {
         await withCodex(this.socketPath, async rpc => {
           dispatched = true;
-          const started = await rpc('thread/start', { cwd: project, ephemeral: false });
+          const started = await rpc('thread/start', { cwd: project, ephemeral: false, ...action.settings });
           if (!uuid.test(started?.thread?.id)) throw new Error(ui.missingUuid);
           this.creation = { state: 'binding', project, thread: started.thread.id, named: false };
           await this.save();
@@ -523,6 +558,17 @@ export class ForumBridge {
       if (action.type === 'list') return await this.panel(action.filter, action.page);
       if (action.type === 'new') return await this.newSession();
       if (action.type === 'project') return await this.createSession(action.project, action);
+      if (action.operation?.thread && this.entries[action.operation.thread]?.state === 'open')
+        return await this.sendCreatedLink(action.operation.thread);
+      if (action.operation && this.creation) return await this.creationNotice();
+      if (action.type === 'models') return await this.pickModel(action);
+      if (action.type === 'model') return await this.pickEffort(action);
+      if (action.type === 'effort') return await this.pickSpeed(action);
+      if (action.type === 'speed') {
+        const { text, rows, offered: projects } = action.picker;
+        const settings = { ...action.settings, serviceTier: action.serviceTier };
+        return await this.sendPanel(text, rows, projects.map(project => ({ ...project, settings })));
+      }
       if (action.type === 'retry') {
         if (this.creation?.thread === action.id) return await this.finishCreation();
         if (this.entries[action.id]?.state === 'open') return await this.sendCreatedLink(action.id);
