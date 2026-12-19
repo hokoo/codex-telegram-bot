@@ -20,6 +20,12 @@ const sessionStatus = thread => {
     status.activeFlags?.includes('waitingOnUserInput') ? ui.waitingInput : ui.running;
   return { idle: ui.idle, notLoaded: ui.notLoaded, systemError: ui.systemError }[status?.type] || ui.unknown;
 };
+const sessionIcon = thread => {
+  const status = thread.status;
+  if (status?.type === 'active') return status.activeFlags?.includes('waitingOnApproval') ? '🟡' :
+    status.activeFlags?.includes('waitingOnUserInput') ? '🟠' : '🟢';
+  return {idle: '⚪', notLoaded: '🔵', systemError: '🔴'}[status?.type] || '🟣';
+};
 const sessionLabel = thread => {
   const name = typeof thread.name === 'string' && thread.name.trim() ? thread.name.trim() : `Codex ${thread.id.slice(0, 8)}`;
   const project = typeof thread.cwd === 'string' ? basename(thread.cwd) : '';
@@ -700,7 +706,7 @@ export class ForumBridge {
     const pageCount = Math.max(1, Math.ceil(sessions.length / 5));
     page = Math.max(0, Math.min(page, pageCount - 1));
     for (const thread of sessions.slice(page * 5, page * 5 + 5))
-      rows.push([button(`${sessionStatus(thread)} ${multi ? `[${thread.profile}] ` : ''}${sessionLabel(thread)}`,
+      rows.push([button(`${sessionIcon(thread)} ${multi ? `[${thread.profile}] ` : ''}${sessionLabel(thread)}`,
         { type: 'select', id: thread.id, profile: thread.profile })]);
     const navigation = [];
     if (page) navigation.push(button(ui.previous, { type: 'list', filter, page: page - 1 }));

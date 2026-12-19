@@ -1009,9 +1009,9 @@ test('forum panel lists account sessions, validates buttons and reuses or reopen
   const wss = new WebSocketServer({ server });
   const group = -1001234567890, owner = 7;
   const ids = Array.from({ length: 7 }, (_, i) => `00000000-0000-4000-a000-${String(i + 1).padStart(12, '0')}`);
-  const statuses = ['active', 'active', 'idle', 'notLoaded', 'systemError', 'idle', 'active'];
+  const statuses = ['active', 'active', 'idle', 'notLoaded', 'systemError', 'active', 'unknown'];
   const sessions = ids.map((id, i) => ({ id, name: `Session ${i + 1}`, cwd: `/projects/project-${i + 1}`,
-    updatedAt: 100 - i, status: statuses[i] === 'active' ? { type: 'active', activeFlags: i === 0 ? ['waitingOnUserInput'] : [] } : { type: statuses[i] } }));
+    updatedAt: 100 - i, status: statuses[i] === 'active' ? { type: 'active', activeFlags: i === 0 ? ['waitingOnUserInput'] : i === 5 ? ['waitingOnApproval'] : [] } : { type: statuses[i] } }));
   const rpc = [], calls = [], sent = [];
   let available = true;
   let bridge;
@@ -1074,11 +1074,13 @@ test('forum panel lists account sessions, validates buttons and reuses or reopen
   assert.equal(rpc.some(request => request.method === 'thread/resume'), false);
   await click(sent[0], button(sent[0], ui.all));
   const listMessage = sent.at(-1);
-  assert.equal(listMessage.reply_markup.inline_keyboard[1][0].text, `${ui.waitingInput} Session 1 · project-1`);
-  assert.ok(listMessage.reply_markup.inline_keyboard[5][0].text.startsWith(`${ui.systemError} Session 5`));
+  assert.deepEqual(listMessage.reply_markup.inline_keyboard.slice(1, 6).map(row => row[0].text.split(' ')[0]),
+    ['🟠', '🟢', '⚪', '🔵', '🔴']);
+  assert.equal(listMessage.reply_markup.inline_keyboard[1][0].text, '🟠 Session 1 · project-1');
   await click(listMessage, button(listMessage, ui.next));
   assert.match(sent.at(-1).text, /2\/2/);
-  assert.match(sent.at(-1).reply_markup.inline_keyboard[1][0].text, /Session 6/);
+  assert.equal(sent.at(-1).reply_markup.inline_keyboard[1][0].text, '🟡 Session 6 · project-6');
+  assert.equal(sent.at(-1).reply_markup.inline_keyboard[2][0].text, '🟣 Session 7 · project-7');
   await click(sent[0], button(sent[0], ui.active));
   assert.ok(sent.at(-1).text.includes(ui.active));
   assert.equal(sent.at(-1).reply_markup.inline_keyboard.flat().some(item => item.text.includes('Session 5')), false);
