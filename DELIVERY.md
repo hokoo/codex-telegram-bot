@@ -79,3 +79,11 @@ Root accepted D at `6ebba05` and verified the product diff hash and final log. `
 ### Independent acceptance of multiple accounts
 
 `pass_with_notes` for `3c73ffb → 8117146 → 6ebba0508a82cc454d9b5c480776c15822e1df1b` from independent reviewer `/root/profile_qa` (`01a288be-ae47-7842-b1f3-9a12fb912a1e`). Both batches are accepted. The reviewer checked the code, committed hashes and final 37/37 result. Live Telegram delivery remains untested. An uncertain start or a UUID collision may need manual reconciliation of the saved reservation. The reviewer stopped with no running commands and was archived with exit 0, confirmed absent from the active tree. Local commits only. No push, deployment, live topic migration or service restart.
+
+## Session icons and live follow-ups · 2026-12-18
+
+Accepted and running locally on `27cd689` plus the uncommitted changes in `README.md`, `bot.js`, `bot.test.js`, `forum.js` and `messages.js`. Their binary diff SHA-256 is `4e94cae1cd14d3a9fad44d802ce6cc2ca16e3a6c8a3154b2471baf73f3e2be18`. The list uses seven status icons. Follow-ups target the current turn. Unconfirmed steers are never submitted again automatically.
+
+- Worker `/root/telegram_input` (`01a28a7d-af0e-7241-ad09-4dd7c1d97160`) stopped with no processes or descendants. Accepted and archived with CLI exit 0, confirmed absent. `node --check` passed on all changed JavaScript, 11 focused tests passed and `git diff --check` passed. On Node 24.13.1, `npm test` passed 38/38 with zero skips (10.58 s, `/tmp/telegram-session-suite.vnWhUA.log`).
+- Both profiles populated the local panel. A read-only check against an active Codex 0.179.0 session matched the correct turn at a simulated write endpoint. No live test prompt or phone check. The bot restarted at 22:55 +04 with the Codex daemon preserved. The temporary systemd setting was removed and polling resumed.
+- Nine open subscriptions connected. Of the remaining links, 24 were already archived and five failed the profile check after their projects changed ownership. Telegram rejected one topic icon update with `TOPIC_ID_INVALID`. No links were migrated or removed.
