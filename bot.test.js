@@ -531,6 +531,79 @@ test('forum IDs use Telegram numeric conversion across supergroup range', () => 
   assert.throws(() => parseGroupId('-1997852516353'), /TELEGRAM_GROUP_ID/);
 });
 
+test('ordinary Telegram follow-ups steer a live turn and recover only confirmed completion', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tg-steer-'));
+  const socket = join(dir, 'codex.sock');
+  const server = createServer();
+  const wss = new WebSocketServer({server});
+  t.after(async () => {
+    for (const ws of wss.clients) ws.terminate();
+    wss.close(); server.close();
+    await rm(dir, {recursive: true, force: true});
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  const thread = '00000000-0000-4000-a000-000000000001';
+  const requests = [];
+  let mode = 'active', turn = 'turn-1';
+  wss.on('connection', ws => ws.on('message', raw => {
+    const {id, method, params} = JSON.parse(raw);
+    if (id === undefined) return;
+    requests.push({method, params});
+    if (method === 'turn/steer' && mode === 'ended') {
+      turn = null;
+      ws.send(JSON.stringify({id, error: {message: 'turn ended'}}));
+      return;
+    }
+    if (method === 'turn/steer' && mode === 'new-turn') {
+      turn = 'turn-2'; mode = 'active';
+      ws.send(JSON.stringify({id, error: {message: 'turn changed'}}));
+      return;
+    }
+    if (method === 'turn/steer' && mode === 'rejected') {
+      ws.send(JSON.stringify({id, error: {message: 'turn is not steerable'}}));
+      return;
+    }
+    if (method === 'turn/steer' && mode === 'uncertain') {
+      ws.close();
+      return;
+    }
+    if (method === 'turn/steer' && mode === 'malformed') {
+      ws.send(JSON.stringify({id, result: {turnId: 'wrong-turn'}}));
+      return;
+    }
+    const result = method === 'thread/turns/list' ? {data: turn ? [{id: turn, status: 'inProgress'}] : []} :
+      method === 'turn/steer' ? {turnId: turn} : method === 'thread/queue/add' ?
+        {queuedSubmission: {id: 'queued', clientUserMessageId: params.clientUserMessageId}} :
+        method === 'thread/resume' ? {thread: {id: thread}} : {};
+    ws.send(JSON.stringify({id, result}));
+  }));
+  const reactions = [];
+  const api = async (method, body) => { if (method === 'setMessageReaction') reactions.push(body); };
+  const send = message_id => queueTelegramPrompt(api, socket, '99', thread,
+    {chat: {id: 7}, message_id}, `follow-up ${message_id}`);
+  await send(1);
+  assert.equal(requests.filter(x => x.method === 'turn/steer').length, 1);
+  assert.equal(requests.some(x => x.method === 'thread/queue/add'), false);
+  assert.deepEqual(requests.find(x => x.method === 'turn/steer').params,
+    {threadId: thread, expectedTurnId: 'turn-1', input: [{type: 'text', text: 'follow-up 1'}],
+      clientUserMessageId: 'telegram-message:99:7:1'});
+  mode = 'ended';
+  await send(2);
+  assert.equal(requests.filter(x => x.method === 'thread/queue/add').length, 1);
+  turn = 'turn-1'; mode = 'new-turn';
+  await send(3);
+  assert.equal(requests.filter(x => x.method === 'turn/steer').at(-1).params.expectedTurnId, 'turn-2');
+  mode = 'rejected';
+  await assert.rejects(send(4), /not steerable/);
+  mode = 'malformed';
+  await assert.rejects(send(5), /did not confirm the Telegram steer/);
+  mode = 'uncertain';
+  await assert.rejects(send(6));
+  assert.equal(requests.filter(x => x.method === 'thread/queue/add').length, 1);
+  assert.deepEqual(reactions.map(x => x.message_id), [1, 2, 3]);
+});
+
 test('Telegram queues text, audio paths and transcripts with distinct reactions', {timeout: 10000}, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'tg-queue-test-'));
   const path = join(dir, 'daemon.sock');
@@ -569,6 +642,7 @@ test('Telegram queues text, audio paths and transcripts with distinct reactions'
       }
       result = {thread: {id: params.threadId}};
     }
+    if (method === 'thread/turns/list') result = {data: []};
     if (method === 'thread/queue/add') {
       inputs.push([params.threadId, params.input[0].text]);
       if (params.input[0].text === 'Fast start')
@@ -735,6 +809,7 @@ test('forum control keeps two sessions isolated through concurrent attach, resta
         status: {type: params.threadId === first ? 'active' : 'idle'}}};
     }
     if (method === 'thread/read') result = {thread: {name: `Session ${params.threadId.slice(-1)}`, status: {type: 'idle'}}};
+    if (method === 'thread/turns/list') result = {data: []};
     if (method === 'thread/queue/add') {
       requests.push([params.threadId, params.input[0].text]);
       result = {queuedSubmission: {...params, id: 'queued'}};
@@ -1076,6 +1151,7 @@ test('new forum session survives repeated buttons, queues its first prompt, and 
     if (method === 'thread/name/set') name = params.name;
     if (method === 'thread/resume') result = {thread: {id: params.threadId, name, status: {type: 'idle'}}};
     if (method === 'thread/read') result = {thread: {status: {type: 'idle'}}};
+    if (method === 'thread/turns/list') result = {data: []};
     if (method === 'thread/queue/add') {
       prompts.push(params.input[0].text);
       result = {queuedSubmission: {id: 'queued', clientUserMessageId: params.clientUserMessageId}};
@@ -1443,6 +1519,7 @@ test('a private Telegram album spans polls and a restart and enters its original
     if (id === undefined) return;
     let result = {};
     if (method === 'initialize') assert.equal(params.capabilities.experimentalApi, true);
+    if (method === 'thread/turns/list') result = {data: []};
     if (method === 'thread/queue/add') {
       const input = [];
       for (const item of params.input) {
@@ -1628,6 +1705,7 @@ test('two Codex sockets bind topics to their profile and block a wrong-profile q
         resumed.push([index, params.threadId]);
         result = {thread: {id: params.threadId, cwd: projects[index]}};
       }
+      if (method === 'thread/turns/list') result = {data: []};
       if (method === 'thread/queue/add') {
         queued.push([index, params.threadId]);
         result = {queuedSubmission: {id: 'q', clientUserMessageId: params.clientUserMessageId}};
@@ -1703,6 +1781,7 @@ test('multi-profile forum panels choose a project first and keep callbacks on th
       if (method === 'model/list') result = {data: [{model: `model-${i}`, defaultReasoningEffort: 'medium',
         supportedReasoningEfforts: [{reasoningEffort: 'medium'}]}], nextCursor: null};
       if (method === 'thread/start') result = {thread: {id: startedId, cwd: params.cwd}};
+      if (method === 'thread/turns/list') result = {data: []};
       if (method === 'thread/queue/add') result = {queuedSubmission: {id: 'q', clientUserMessageId: params.clientUserMessageId}};
       ws.send(JSON.stringify({id, result}));
     }));
@@ -1981,6 +2060,7 @@ test('private profiles route and restart on exact sockets while a legacy album w
         resumed.push(index);
         result = {thread: {id, cwd: projects[index]}};
       }
+      if (method === 'thread/turns/list') result = {data: []};
       if (method === 'thread/queue/add') {
         queued.push([index, params.threadId, params.input[0].type]);
         result = {queuedSubmission: {id: 'queued', clientUserMessageId: params.clientUserMessageId, input: params.input}};

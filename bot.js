@@ -402,7 +402,31 @@ async function queueTelegramInput(api, socketPath, bot, threadId, messages, inpu
   queueReactionUpdates.set(clientUserMessageId, pending);
   try {
     return await withCodex(socket, async rpc => {
-      await binding.verify?.(rpc);
+      const verified = await binding.verify?.(rpc);
+      const latestTurn = async () => {
+        const recent = await rpc('thread/turns/list', {threadId: targetThread, limit: 1,
+          sortDirection: 'desc', itemsView: 'notLoaded'});
+        if (!Array.isArray(recent?.data)) throw new Error('Codex did not confirm the current turn');
+        const turn = recent.data[0];
+        if (turn?.status === 'inProgress' && (typeof turn.id !== 'string' || !turn.id))
+          throw new Error('Codex returned an invalid active turn');
+        return turn;
+      };
+      let turn = ['idle', 'notLoaded'].includes(verified?.thread?.status?.type) ? undefined : await latestTurn();
+      for (let attempt = 0; turn?.status === 'inProgress'; attempt++) {
+        try {
+          const result = await rpc('turn/steer', {threadId: targetThread, expectedTurnId: turn.id,
+            input, clientUserMessageId});
+          if (result?.turnId !== turn.id) throw new Error('Codex did not confirm the Telegram steer');
+          pending.update ??= Promise.all(messages.map(message => react(api, message, '✍')));
+          return result;
+        } catch (err) {
+          if (!err.definitive) throw err;
+          const previous = turn.id;
+          turn = await latestTurn();
+          if (turn?.status === 'inProgress' && (turn.id === previous || attempt > 0)) throw err;
+        }
+      }
       const result = await rpc('thread/queue/add', {threadId: targetThread, input, clientUserMessageId});
       const receipt = result?.queuedSubmission;
       if (!receipt?.id || receipt.clientUserMessageId !== clientUserMessageId)
@@ -605,6 +629,7 @@ export async function privateProfiles({api, owner, tokenId, botUsername, profile
     ]);
     if (result?.thread?.id !== thread) throw new Error('Codex returned a different session');
     await profiles.verify(alias, result.thread.cwd || result.cwd, () => account);
+    return result;
   };
   const binding = async key => {
     const {alias} = decode(key);
